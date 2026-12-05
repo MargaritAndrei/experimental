@@ -1,5 +1,5 @@
 mod compiler;
-use base64::{engine::general_purpose::STANDARD, Engine};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use chromiumoxide::browser::{Browser, BrowserConfig};
 use chromiumoxide::cdp::browser_protocol::network::{
     EventLoadingFinished, EventRequestWillBeSent, EventResponseReceived, GetResponseBodyParams,
@@ -105,7 +105,9 @@ fn redact_url(raw_url: &str) -> String {
         return raw_url.to_string();
     };
 
-    let sensitive_keys = ["key", "token", "secret", "password", "auth", "api_key", "apikey"];
+    let sensitive_keys = [
+        "key", "token", "secret", "password", "auth", "api_key", "apikey",
+    ];
     let pairs: Vec<(String, String)> = parsed
         .query_pairs()
         .map(|(k, v)| {
@@ -212,9 +214,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     #[cfg(target_os = "macos")]
     {
-        builder = builder.chrome_executable(
-            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-        );
+        builder = builder
+            .chrome_executable("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
     }
 
     let config = builder.build()?;
@@ -312,17 +313,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .await
             {
                 let mut map = traces_fin.lock().unwrap();
-                if let Some(entry) = map.get_mut(&id_str) {
-                    if let Some(ref mut resp) = entry.response {
-                        resp.body = Some(body_res.result.body.clone());
-                        println!(
-                            "[RES] {} {} -> status {} ({} bytes)",
-                            entry.method,
-                            entry.url,
-                            resp.status,
-                            body_res.result.body.len()
-                        );
-                    }
+                if let Some(entry) = map.get_mut(&id_str)
+                    && let Some(ref mut resp) = entry.response
+                {
+                    resp.body = Some(body_res.result.body.clone());
+                    println!(
+                        "[RES] {} {} -> status {} ({} bytes)",
+                        entry.method,
+                        entry.url,
+                        resp.status,
+                        body_res.result.body.len()
+                    );
                 }
             }
         }

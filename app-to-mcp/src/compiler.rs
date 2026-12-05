@@ -5,17 +5,24 @@ use url::Url;
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct CapturedResponse {
+    // status/mime_type/headers vin din trace prin serde; le va folosi runtime-ul (#73).
+    #[allow(dead_code)]
     pub status: i64,
+    #[allow(dead_code)]
     pub mime_type: String,
+    #[allow(dead_code)]
     pub headers: HashMap<String, String>,
     pub body: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct TraceEntry {
+    // request_id/headers vin din trace prin serde; le va folosi runtime-ul (#73).
+    #[allow(dead_code)]
     pub request_id: String,
     pub method: String,
     pub url: String,
+    #[allow(dead_code)]
     pub headers: HashMap<String, String>,
     pub post_data: Option<String>,
     pub response: Option<CapturedResponse>,
@@ -171,37 +178,48 @@ fn build_tool_name(method: &str, normalized_path: &str) -> String {
 }
 
 fn infer_output_schema(entries: &[TraceEntry]) -> OutputSchema {
-    let priority = ["objectID", "id", "title", "name", "url", "author", "points", "created_at"];
+    let priority = [
+        "objectID",
+        "id",
+        "title",
+        "name",
+        "url",
+        "author",
+        "points",
+        "created_at",
+    ];
 
     for entry in entries {
-        let Some(resp) = &entry.response else { continue };
+        let Some(resp) = &entry.response else {
+            continue;
+        };
         let Some(body_str) = &resp.body else { continue };
-        let Ok(json_val) = serde_json::from_str::<Value>(body_str) else { continue };
+        let Ok(json_val) = serde_json::from_str::<Value>(body_str) else {
+            continue;
+        };
 
         if let Some(obj) = json_val.as_object() {
             for (k, v) in obj {
-                if let Some(arr) = v.as_array() {
-                    if let Some(Value::Object(first_item)) = arr.first() {
-                        let mut pick: Vec<String> = priority
-                            .iter()
-                            .filter(|&&pk| first_item.contains_key(pk))
-                            .map(|&pk| pk.to_string())
-                            .collect();
+                if let Some(Value::Object(first_item)) = v.as_array().and_then(|arr| arr.first()) {
+                    let mut pick: Vec<String> = priority
+                        .iter()
+                        .filter(|&&pk| first_item.contains_key(pk))
+                        .map(|&pk| pk.to_string())
+                        .collect();
 
-                        for key in first_item.keys() {
-                            if pick.len() >= 6 {
-                                break;
-                            }
-                            if !key.starts_with('_') && !pick.contains(key) {
-                                pick.push(key.clone());
-                            }
+                    for key in first_item.keys() {
+                        if pick.len() >= 6 {
+                            break;
                         }
-
-                        return OutputSchema {
-                            items_path: Some(format!("$.{}[*]", k)),
-                            pick,
-                        };
+                        if !key.starts_with('_') && !pick.contains(key) {
+                            pick.push(key.clone());
+                        }
                     }
+
+                    return OutputSchema {
+                        items_path: Some(format!("$.{}[*]", k)),
+                        pick,
+                    };
                 }
             }
         }
@@ -278,7 +296,10 @@ fn detect_auth(entries: &[TraceEntry], app_id: &str) -> Option<AuthSpec> {
     })
 }
 
-pub fn compile_trace_to_yaml(trace_path: &str, out_path: &str) -> Result<(), Box<dyn std::error::Error>> {
+pub fn compile_trace_to_yaml(
+    trace_path: &str,
+    out_path: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
     let raw = std::fs::read_to_string(trace_path)?;
     let entries: Vec<TraceEntry> = serde_json::from_str(&raw)?;
 
@@ -294,7 +315,9 @@ pub fn compile_trace_to_yaml(trace_path: &str, out_path: &str) -> Result<(), Box
     let mut primary_base_url = String::new();
 
     for entry in entries {
-        let Ok(parsed) = Url::parse(&entry.url) else { continue };
+        let Ok(parsed) = Url::parse(&entry.url) else {
+            continue;
+        };
         let origin = format!(
             "{}://{}",
             parsed.scheme(),
@@ -328,11 +351,11 @@ pub fn compile_trace_to_yaml(trace_path: &str, out_path: &str) -> Result<(), Box
                 }
             }
 
-            if let Some(post_str) = &item.post_data {
-                if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(post_str) {
-                    for (k, v) in map {
-                        body_observations.entry(k).or_default().push(v);
-                    }
+            if let Some(post_str) = &item.post_data
+                && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(post_str)
+            {
+                for (k, v) in map {
+                    body_observations.entry(k).or_default().push(v);
                 }
             }
         }
@@ -387,7 +410,10 @@ pub fn compile_trace_to_yaml(trace_path: &str, out_path: &str) -> Result<(), Box
 
         tools.push(ToolSpec {
             name: tool_name,
-            description: format!("{} {} (inferred from {} trace samples)", method, norm_path, total),
+            description: format!(
+                "{} {} (inferred from {} trace samples)",
+                method, norm_path, total
+            ),
             risk,
             sample_count: total,
             request: RequestTemplate {
@@ -421,7 +447,11 @@ pub fn compile_trace_to_yaml(trace_path: &str, out_path: &str) -> Result<(), Box
 
     let yaml_out = serde_yaml::to_string(&spec)?;
     std::fs::write(out_path, yaml_out)?;
-    println!("Compilat cu succes {} tool-uri in {}!", spec.tools.len(), out_path);
+    println!(
+        "Compilat cu succes {} tool-uri in {}!",
+        spec.tools.len(),
+        out_path
+    );
 
     Ok(())
 }
@@ -464,7 +494,10 @@ mod tests {
     #[test]
     fn path_version_segment_not_treated_as_id() {
         // /1/indexes/... -> versiunea API ramane, nu devine {id}
-        assert_eq!(normalize_path("/1/indexes/Item_dev/query"), "/1/indexes/Item_dev/query");
+        assert_eq!(
+            normalize_path("/1/indexes/Item_dev/query"),
+            "/1/indexes/Item_dev/query"
+        );
     }
 
     #[test]
