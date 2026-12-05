@@ -148,11 +148,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         compiler::compile_trace_to_yaml("trace.json", "app-spec.yaml")?;
         return Ok(());
     }
-    let config = BrowserConfig::builder()
+    let mut builder = BrowserConfig::builder()
         .with_head()
-        .user_data_dir("/tmp/app-to-mcp-profile")
-        .build()?;
+        .user_data_dir("/tmp/app-to-mcp-profile");
 
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder.chrome_executable(
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        );
+    }
+
+    let config = builder.build()?;
     let (mut browser, mut handler) = Browser::launch(config).await?;
 
     let handler_task = tokio::spawn(async move {
