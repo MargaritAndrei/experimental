@@ -1,3 +1,8 @@
 target/
 trace.json
 app-spec.yaml
+
+# app-to-mcp are binare (cli, prototype), deci lock-ul trebuie comis
+# ca build-ul si CI sa fie reproductibile. Anuleaza regula Cargo.lock
+# din .gitignore-ul radacina al monorepo-ului.
+!Cargo.lock
