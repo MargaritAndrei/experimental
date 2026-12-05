@@ -6,4 +6,4 @@ license.workspace = true
 
 [dependencies]
 thiserror.workspace = true
-tracing.workspace = true
+# tracing.workspace = true  # TODO(radu): decomenteaza cand folosesti tracing in acest crate
