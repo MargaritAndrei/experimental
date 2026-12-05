@@ -208,15 +208,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         compiler::compile_trace_to_yaml("trace.json", "app-spec.yaml")?;
         return Ok(());
     }
-    let mut builder = BrowserConfig::builder()
+    let builder = BrowserConfig::builder()
         .with_head()
         .user_data_dir("/tmp/app-to-mcp-profile");
 
+    // Pe macOS, Chrome nu e in PATH: dam calea explicita. Pe Linux blocul dispare,
+    // iar `builder` ramane nemodificat (fara `mut`, ca sa nu pice clippy unused_mut).
     #[cfg(target_os = "macos")]
-    {
-        builder = builder
-            .chrome_executable("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
-    }
+    let builder =
+        builder.chrome_executable("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
 
     let config = builder.build()?;
     let (mut browser, mut handler) = Browser::launch(config).await?;
