@@ -65,6 +65,9 @@ pub struct AppMeta {
 pub struct ToolSpec {
     pub name: String,
     pub description: String,
+    // Nivel de risc determinat de euristici: "read" | "write" | "destructive".
+    // LLM-ul (optional, mai tarziu) poate doar RIDICA acest nivel, niciodata cobori.
+    pub risk: String,
     pub sample_count: usize,
     pub request: RequestTemplate,
     pub input: InputSchema,
@@ -210,6 +213,36 @@ fn infer_output_schema(entries: &[TraceEntry]) -> OutputSchema {
     }
 }
 
+// Clasifica riscul unui tool DOAR pe euristici (fara LLM).
+// Porneste de la metoda HTTP, apoi ridica daca path-ul contine cuvinte periculoase.
+// Nu coboara niciodata sub nivelul dat de metoda.
+fn classify_risk(method: &str, path: &str) -> String {
+    let path_l = path.to_lowercase();
+
+    // Cuvinte care fac o actiune distructiva/ireversibila sau cu efect extern.
+    let destructive_words = [
+        "delete", "remove", "destroy", "send", "pay", "publish", "cancel", "transfer", "charge",
+    ];
+    if destructive_words.iter().any(|w| path_l.contains(w)) {
+        return "destructive".to_string();
+    }
+
+    // Nivel de baza dupa metoda HTTP.
+    match method.to_uppercase().as_str() {
+        "DELETE" => "destructive".to_string(),
+        "POST" | "PUT" | "PATCH" => {
+            // POST pe cai de citire (search/query) ramane "read" (ex. Algolia).
+            let read_words = ["search", "query", "list", "find", "lookup"];
+            if read_words.iter().any(|w| path_l.contains(w)) {
+                "read".to_string()
+            } else {
+                "write".to_string()
+            }
+        }
+        _ => "read".to_string(), // GET, HEAD si restul
+    }
+}
+
 // Aduna tipurile de auth vazute in trace si alege unul dominant.
 // Intoarce None daca niciun request nu avea auth.
 fn detect_auth(entries: &[TraceEntry], app_id: &str) -> Option<AuthSpec> {
@@ -350,10 +383,12 @@ pub fn compile_trace_to_yaml(trace_path: &str, out_path: &str) -> Result<(), Box
 
         let tool_name = build_tool_name(&method, &norm_path);
         let output_schema = infer_output_schema(&group);
+        let risk = classify_risk(&method, &norm_path);
 
         tools.push(ToolSpec {
             name: tool_name,
             description: format!("{} {} (inferred from {} trace samples)", method, norm_path, total),
+            risk,
             sample_count: total,
             request: RequestTemplate {
                 method: method.clone(),
@@ -389,4 +424,51 @@ pub fn compile_trace_to_yaml(trace_path: &str, out_path: &str) -> Result<(), Box
     println!("Compilat cu succes {} tool-uri in {}!", spec.tools.len(), out_path);
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn risk_get_is_read() {
+        assert_eq!(classify_risk("GET", "/api/users"), "read");
+    }
+
+    #[test]
+    fn risk_post_search_stays_read() {
+        // Un POST de cautare nu modifica nimic -> read (ex. Algolia).
+        assert_eq!(classify_risk("POST", "/1/indexes/Item_dev/query"), "read");
+        assert_eq!(classify_risk("POST", "/api/search"), "read");
+    }
+
+    #[test]
+    fn risk_post_create_is_write() {
+        assert_eq!(classify_risk("POST", "/api/v2/invoices"), "write");
+        assert_eq!(classify_risk("PUT", "/api/users/42"), "write");
+    }
+
+    #[test]
+    fn risk_delete_is_destructive() {
+        assert_eq!(classify_risk("DELETE", "/api/users/42"), "destructive");
+    }
+
+    #[test]
+    fn risk_dangerous_words_raise_to_destructive() {
+        // Cuvintele periculoase in path ridica nivelul chiar si pe POST.
+        assert_eq!(classify_risk("POST", "/api/invoices/send"), "destructive");
+        assert_eq!(classify_risk("POST", "/api/payments/pay"), "destructive");
+        assert_eq!(classify_risk("POST", "/api/posts/publish"), "destructive");
+    }
+
+    #[test]
+    fn path_version_segment_not_treated_as_id() {
+        // /1/indexes/... -> versiunea API ramane, nu devine {id}
+        assert_eq!(normalize_path("/1/indexes/Item_dev/query"), "/1/indexes/Item_dev/query");
+    }
+
+    #[test]
+    fn path_numeric_id_is_normalized() {
+        assert_eq!(normalize_path("/api/users/12345"), "/api/users/{id}");
+    }
 }
