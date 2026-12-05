@@ -19,13 +19,26 @@ pub struct TraceEntry {
     pub headers: HashMap<String, String>,
     pub post_data: Option<String>,
     pub response: Option<CapturedResponse>,
+    // Tipul de auth, pus de recorder. Vechile trace-uri nu il au -> default "none".
+    #[serde(default)]
+    pub auth_kind: String,
 }
 
 #[derive(Debug, Serialize)]
 pub struct AppSpec {
     pub version: String,
     pub app: AppMeta,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth: Option<AuthSpec>,
     pub tools: Vec<ToolSpec>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AuthSpec {
+    // "bearer" | "cookie" | "api_key" | "basic" | "authorization"
+    pub kind: String,
+    // Referinta catre OS keychain. Valoarea reala NU sta niciodata in spec.
+    pub secret_ref: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -183,6 +196,30 @@ fn infer_output_schema(entries: &[TraceEntry]) -> OutputSchema {
     }
 }
 
+// Aduna tipurile de auth vazute in trace si alege unul dominant.
+// Intoarce None daca niciun request nu avea auth.
+fn detect_auth(entries: &[TraceEntry], app_id: &str) -> Option<AuthSpec> {
+    // Numaram fiecare tip de auth intalnit (ignoram "none" si gol).
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for e in entries {
+        if e.auth_kind.is_empty() || e.auth_kind == "none" {
+            continue;
+        }
+        *counts.entry(e.auth_kind.clone()).or_default() += 1;
+    }
+
+    // Alegem tipul cel mai frecvent (bearer/cookie bat api_key la egalitate de interes).
+    let kind = counts
+        .into_iter()
+        .max_by_key(|(_, n)| *n)
+        .map(|(k, _)| k)?;
+
+    Some(AuthSpec {
+        kind,
+        secret_ref: format!("keychain://app-to-mcp/{}", app_id),
+    })
+}
+
 pub fn compile_trace_to_yaml(trace_path: &str, out_path: &str) -> Result<(), Box<dyn std::error::Error>> {
     let raw = std::fs::read_to_string(trace_path)?;
     let entries: Vec<TraceEntry> = serde_json::from_str(&raw)?;
@@ -190,6 +227,10 @@ pub fn compile_trace_to_yaml(trace_path: &str, out_path: &str) -> Result<(), Box
     if entries.is_empty() {
         return Err("trace.json este gol!".into());
     }
+
+    // Detectam auth INAINTE ca bucla de clustering sa consume `entries`.
+    let app_id = "recorded-web-app";
+    let auth = detect_auth(&entries, app_id);
 
     let mut clusters: BTreeMap<(String, String, String), Vec<TraceEntry>> = BTreeMap::new();
     let mut primary_base_url = String::new();
@@ -311,9 +352,10 @@ pub fn compile_trace_to_yaml(trace_path: &str, out_path: &str) -> Result<(), Box
     let spec = AppSpec {
         version: "0.1".to_string(),
         app: AppMeta {
-            name: "recorded-web-app".to_string(),
+            name: app_id.to_string(),
             base_url: primary_base_url,
         },
+        auth,
         tools,
     };
 

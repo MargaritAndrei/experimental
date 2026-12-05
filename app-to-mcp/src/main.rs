@@ -28,6 +28,41 @@ struct TraceEntry {
     headers: HashMap<String, String>,
     post_data: Option<String>,
     response: Option<CapturedResponse>,
+    // Tipul de autentificare detectat din headerele BRUTE, inainte de redactare.
+    // Doar eticheta ("bearer" / "cookie" / "api_key" / "none"), niciodata valoarea.
+    auth_kind: String,
+}
+
+// Deduce tipul de autentificare din headere + url, uitandu-se la valorile REALE
+// (apelat inainte de redactare). Nu salveaza nicio valoare, doar eticheta.
+fn detect_auth_kind(raw_headers: &serde_json::Value, url_str: &str) -> String {
+    if let Some(obj) = raw_headers.as_object() {
+        for (k, v) in obj {
+            let key = k.to_lowercase();
+            let val = v.as_str().unwrap_or("");
+            if key == "authorization" {
+                if val.to_lowercase().starts_with("bearer ") {
+                    return "bearer".to_string();
+                }
+                if val.to_lowercase().starts_with("basic ") {
+                    return "basic".to_string();
+                }
+                return "authorization".to_string();
+            }
+            if key == "cookie" {
+                return "cookie".to_string();
+            }
+            if key == "x-api-key" {
+                return "api_key".to_string();
+            }
+        }
+    }
+    // Cheie API in query string (ex. Algolia: ?x-algolia-api-key=...)
+    let url_l = url_str.to_lowercase();
+    if url_l.contains("api-key=") || url_l.contains("api_key=") || url_l.contains("apikey=") {
+        return "api_key".to_string();
+    }
+    "none".to_string()
 }
 
 fn is_noise(url_str: &str) -> bool {
@@ -199,6 +234,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .and_then(decode_and_redact_body);
 
             let id = ev.request_id.inner().clone();
+            // Detectam tipul de auth din valorile REALE, inainte sa redactam.
+            let auth_kind = detect_auth_kind(ev.request.headers.inner(), &ev.request.url);
             let clean_url = redact_url(&ev.request.url);
 
             let entry = TraceEntry {
@@ -208,6 +245,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 headers: redact_headers(ev.request.headers.inner()),
                 post_data,
                 response: None,
+                auth_kind,
             };
 
             println!("[REQ] {} {}", entry.method, clean_url);
