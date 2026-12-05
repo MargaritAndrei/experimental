@@ -63,3 +63,5 @@ Aimed at internal tools, B2B apps and the user's own accounts. Not a scraper. Re
     cargo clippy --workspace --all-targets -- -D warnings
     cargo test --workspace
     cargo run -p app-to-mcp -- --help
+
+The recorder + compiler prototype (issues 69-72) still lives in `src/` as the root package `app-to-mcp-prototype`, until it moves into `crates/record` and `crates/compile`. `cargo run` records a session into `trace.json`; `cargo run -- compile` turns it into `app-spec.yaml`.
