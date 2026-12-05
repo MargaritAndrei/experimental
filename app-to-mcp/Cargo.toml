@@ -1,5 +1,35 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/spec",
+    "crates/record",
+    "crates/compile",
+    "crates/runtime",
+    "crates/heal",
+    "crates/cockpit",
+    "cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Working recorder + compiler prototype in `src/` (issues 69-72). It stays the
+# root package, so a plain `cargo run` still starts it. Renamed from
+# `app-to-mcp` because the `cli` crate owns that name; its code moves into
+# `crates/record` and `crates/compile` in follow-up work.
 [package]
-name = "app-to-mcp"
+name = "app-to-mcp-prototype"
 version = "0.1.0"
 edition = "2024"
 
