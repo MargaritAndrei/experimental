@@ -22,6 +22,9 @@ pub struct TraceEntry {
     // Tipul de auth, pus de recorder. Vechile trace-uri nu il au -> default "none".
     #[serde(default)]
     pub auth_kind: String,
+    // Perechea CSRF (nume_cookie, nume_header), pusa de recorder.
+    #[serde(default)]
+    pub csrf: Option<(String, String)>,
 }
 
 #[derive(Debug, Serialize)]
@@ -39,6 +42,17 @@ pub struct AuthSpec {
     pub kind: String,
     // Referinta catre OS keychain. Valoarea reala NU sta niciodata in spec.
     pub secret_ref: String,
+    // Perechea CSRF, daca a fost detectata: de unde se citeste tokenul si unde se trimite.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub csrf: Option<CsrfSpec>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CsrfSpec {
+    // de unde se citeste tokenul (ex. "cookie:XSRF-TOKEN")
+    pub from: String,
+    // unde se trimite inapoi (ex. "header:X-XSRF-TOKEN")
+    pub to: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -208,15 +222,26 @@ fn detect_auth(entries: &[TraceEntry], app_id: &str) -> Option<AuthSpec> {
         *counts.entry(e.auth_kind.clone()).or_default() += 1;
     }
 
-    // Alegem tipul cel mai frecvent (bearer/cookie bat api_key la egalitate de interes).
-    let kind = counts
-        .into_iter()
-        .max_by_key(|(_, n)| *n)
-        .map(|(k, _)| k)?;
+    // Primul CSRF intalnit in trace (toate request-urile folosesc aceeasi pereche).
+    let csrf = entries.iter().find_map(|e| {
+        e.csrf.as_ref().map(|(cookie, header)| CsrfSpec {
+            from: format!("cookie:{}", cookie),
+            to: format!("header:{}", header),
+        })
+    });
+
+    // Tipul cel mai frecvent. Daca nu exista auth dar exista CSRF, marcam "cookie"
+    // (CSRF insoteste de regula o sesiune pe cookie), ca sa nu pierdem perechea.
+    let kind = match counts.into_iter().max_by_key(|(_, n)| *n).map(|(k, _)| k) {
+        Some(k) => k,
+        None if csrf.is_some() => "cookie".to_string(),
+        None => return None,
+    };
 
     Some(AuthSpec {
         kind,
         secret_ref: format!("keychain://app-to-mcp/{}", app_id),
+        csrf,
     })
 }
 

@@ -31,6 +31,9 @@ struct TraceEntry {
     // Tipul de autentificare detectat din headerele BRUTE, inainte de redactare.
     // Doar eticheta ("bearer" / "cookie" / "api_key" / "none"), niciodata valoarea.
     auth_kind: String,
+    // Perechea CSRF detectata: (nume_cookie, nume_header). Doar nume, nicio valoare.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    csrf: Option<(String, String)>,
 }
 
 // Deduce tipul de autentificare din headere + url, uitandu-se la valorile REALE
@@ -63,6 +66,26 @@ fn detect_auth_kind(raw_headers: &serde_json::Value, url_str: &str) -> String {
         return "api_key".to_string();
     }
     "none".to_string()
+}
+
+// Detecteaza perechea CSRF: token trimis intr-un request header al carui nume
+// contine "csrf"/"xsrf". Deduce numele cookie-ului pereche (XSRF-TOKEN / CSRF-TOKEN).
+// Intoarce (cookie_name, header_name). Fara valori, doar nume.
+fn detect_csrf(raw_headers: &serde_json::Value) -> Option<(String, String)> {
+    let obj = raw_headers.as_object()?;
+    for (k, _v) in obj {
+        let key = k.to_lowercase();
+        if key.contains("csrf") || key.contains("xsrf") {
+            // Header tipic: x-xsrf-token -> cookie tipic: XSRF-TOKEN
+            let cookie_name = if key.contains("xsrf") {
+                "XSRF-TOKEN"
+            } else {
+                "CSRF-TOKEN"
+            };
+            return Some((cookie_name.to_string(), k.clone()));
+        }
+    }
+    None
 }
 
 fn is_noise(url_str: &str) -> bool {
@@ -234,8 +257,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .and_then(decode_and_redact_body);
 
             let id = ev.request_id.inner().clone();
-            // Detectam tipul de auth din valorile REALE, inainte sa redactam.
+            // Detectam tipul de auth si CSRF din valorile REALE, inainte sa redactam.
             let auth_kind = detect_auth_kind(ev.request.headers.inner(), &ev.request.url);
+            let csrf = detect_csrf(ev.request.headers.inner());
             let clean_url = redact_url(&ev.request.url);
 
             let entry = TraceEntry {
@@ -246,6 +270,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 post_data,
                 response: None,
                 auth_kind,
+                csrf,
             };
 
             println!("[REQ] {} {}", entry.method, clean_url);
