@@ -1,0 +1,406 @@
+{
+  "$defs": {
+    "App": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "origin": {
+          "description": "Site origin (`https://crm.acme.internal`) or the desktop app's identity.",
+          "type": "string"
+        },
+        "version": {
+          "description": "Bumped on every patch a person approves in the cockpit.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "origin",
+        "version"
+      ],
+      "type": "object"
+    },
+    "Auth": {
+      "additionalProperties": false,
+      "properties": {
+        "csrf": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Csrf"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/AuthKind"
+        },
+        "login_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "secret_ref": {
+          "description": "Reference to the credential. Never the credential itself.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "type": "object"
+    },
+    "AuthKind": {
+      "enum": [
+        "cookie-session",
+        "bearer",
+        "oauth-pkce",
+        "none"
+      ],
+      "type": "string"
+    },
+    "Call": {
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "http": {
+              "$ref": "#/$defs/HttpCall"
+            }
+          },
+          "required": [
+            "http"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "graphql": {
+              "$ref": "#/$defs/GraphqlCall"
+            }
+          },
+          "required": [
+            "graphql"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "ui": {
+              "$ref": "#/$defs/UiCall"
+            }
+          },
+          "required": [
+            "ui"
+          ],
+          "type": "object"
+        }
+      ],
+      "description": "A map with exactly one of `http`, `graphql` or `ui`."
+    },
+    "Csrf": {
+      "additionalProperties": false,
+      "description": "Where the CSRF token is read (`cookie:<name>`) and where it is sent (`header:<name>`).\nThe token value is a secret and is not stored.",
+      "properties": {
+        "from": {
+          "type": "string"
+        },
+        "to": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "from",
+        "to"
+      ],
+      "type": "object"
+    },
+    "Fallback": {
+      "additionalProperties": false,
+      "description": "Recorded element path the healer drives when the `call` starts failing.",
+      "properties": {
+        "ui": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ui"
+      ],
+      "type": "object"
+    },
+    "GraphqlCall": {
+      "additionalProperties": false,
+      "properties": {
+        "endpoint": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string"
+        },
+        "variables": {
+          "additionalProperties": {
+            "$ref": "#/$defs/TemplateValue"
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "endpoint",
+        "operation"
+      ],
+      "type": "object"
+    },
+    "HttpCall": {
+      "additionalProperties": false,
+      "properties": {
+        "form": {
+          "additionalProperties": {
+            "$ref": "#/$defs/TemplateValue"
+          },
+          "description": "Form body. A call uses `json` or `form`, and lint rejects a call that sets both.",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "json": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TemplateValue"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "JSON body. A value that is exactly `{{var}}` keeps the variable's type."
+        },
+        "method": {
+          "$ref": "#/$defs/HttpMethod"
+        },
+        "path": {
+          "type": "string"
+        },
+        "query": {
+          "additionalProperties": {
+            "$ref": "#/$defs/TemplateValue"
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "method",
+        "path"
+      ],
+      "type": "object"
+    },
+    "HttpMethod": {
+      "enum": [
+        "GET",
+        "POST",
+        "PUT",
+        "PATCH",
+        "DELETE",
+        "HEAD"
+      ],
+      "type": "string"
+    },
+    "Output": {
+      "additionalProperties": false,
+      "properties": {
+        "pick": {
+          "description": "JSONPath. The runtime returns this slice of the response, not the raw body.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "pick"
+      ],
+      "type": "object"
+    },
+    "Replay": {
+      "additionalProperties": false,
+      "description": "Trace file used to replay the tool and check it still works.",
+      "properties": {
+        "replay": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "replay"
+      ],
+      "type": "object"
+    },
+    "Risk": {
+      "description": "`read` runs on its own, `write` is logged, `destructive` asks for approval\non every call. There is no default: a missing tier is a lint error.",
+      "enum": [
+        "read",
+        "write",
+        "destructive"
+      ],
+      "type": "string"
+    },
+    "SpecVersion": {
+      "description": "`app-to-mcp/v0` is the only format this crate reads.",
+      "enum": [
+        "app-to-mcp/v0"
+      ],
+      "type": "string"
+    },
+    "TemplateValue": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "number"
+        },
+        {
+          "type": "string"
+        },
+        {
+          "items": {
+            "$ref": "#/$defs/TemplateValue"
+          },
+          "type": "array"
+        },
+        {
+          "additionalProperties": {
+            "$ref": "#/$defs/TemplateValue"
+          },
+          "type": "object"
+        }
+      ],
+      "description": "A JSON value. A string that is exactly `{{var}}` is replaced by the variable's own type."
+    },
+    "Tool": {
+      "additionalProperties": false,
+      "properties": {
+        "call": {
+          "$ref": "#/$defs/Call"
+        },
+        "description": {
+          "type": "string"
+        },
+        "fallback": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Fallback"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "input": {
+          "description": "JSON Schema of the arguments. Each tool declares its own properties."
+        },
+        "name": {
+          "type": "string"
+        },
+        "output": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Output"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "risk": {
+          "$ref": "#/$defs/Risk"
+        },
+        "test": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Replay"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "description",
+        "risk",
+        "input",
+        "call"
+      ],
+      "type": "object"
+    },
+    "UiCall": {
+      "additionalProperties": false,
+      "description": "Desktop tools replay an element path from the accessibility tree.",
+      "properties": {
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Top-level document. `spec` says which revision of this format the file uses.",
+  "properties": {
+    "app": {
+      "$ref": "#/$defs/App"
+    },
+    "auth": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Auth"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Absent only when the recorded app needs no credentials."
+    },
+    "spec": {
+      "$ref": "#/$defs/SpecVersion"
+    },
+    "tools": {
+      "items": {
+        "$ref": "#/$defs/Tool"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "spec",
+    "app",
+    "tools"
+  ],
+  "title": "AppSpec",
+  "type": "object"
+}

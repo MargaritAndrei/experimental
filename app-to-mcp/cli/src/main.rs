@@ -1,6 +1,6 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -57,11 +57,25 @@ fn main() -> Result<()> {
         Command::Record { target } => info!(%target, "record: not yet implemented"),
         Command::Compile { trace } => info!(?trace, "compile: not yet implemented"),
         Command::Serve { spec } => info!(?spec, "serve: not yet implemented"),
-        Command::Lint { spec } => info!(?spec, "lint: not yet implemented"),
+        Command::Lint { spec } => lint_spec(&spec)?,
         Command::Test { spec } => info!(?spec, "test: not yet implemented"),
     }
 
     Ok(())
+}
+
+/// Print one line per problem and exit 1. An empty report is a clean spec:
+/// the shell can tell the two apart without parsing the messages.
+fn lint_spec(path: &Path) -> Result<()> {
+    let findings = app_to_mcp_spec::lint_path(path)?;
+    if findings.is_empty() {
+        println!("{}: ok", path.display());
+        return Ok(());
+    }
+    for finding in &findings {
+        eprintln!("error: {finding}");
+    }
+    bail!("{} problem(s) in {}", findings.len(), path.display());
 }
 
 #[cfg(test)]

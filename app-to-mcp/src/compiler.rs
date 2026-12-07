@@ -1,5 +1,15 @@
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+//! Trace → app-to-mcp/v0 spec.
+//!
+//! Clustering and heuristics stay here. The document they produce is the shared
+//! [`app_to_mcp_spec::AppSpec`], so `app-to-mcp lint` and (later) the runtime
+//! read the same format.
+
+use app_to_mcp_spec::TemplateValue;
+use app_to_mcp_spec::{
+    App, AppSpec, Auth, AuthKind, Call, Csrf, HttpCall, HttpMethod, Output, Risk, SpecVersion, Tool,
+};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use url::Url;
 
@@ -32,86 +42,6 @@ pub struct TraceEntry {
     // Perechea CSRF (nume_cookie, nume_header), pusa de recorder.
     #[serde(default)]
     pub csrf: Option<(String, String)>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct AppSpec {
-    pub version: String,
-    pub app: AppMeta,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub auth: Option<AuthSpec>,
-    pub tools: Vec<ToolSpec>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct AuthSpec {
-    // "bearer" | "cookie" | "api_key" | "basic" | "authorization"
-    pub kind: String,
-    // Referinta catre OS keychain. Valoarea reala NU sta niciodata in spec.
-    pub secret_ref: String,
-    // Perechea CSRF, daca a fost detectata: de unde se citeste tokenul si unde se trimite.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub csrf: Option<CsrfSpec>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct CsrfSpec {
-    // de unde se citeste tokenul (ex. "cookie:XSRF-TOKEN")
-    pub from: String,
-    // unde se trimite inapoi (ex. "header:X-XSRF-TOKEN")
-    pub to: String,
-}
-
-#[derive(Debug, Serialize)]
-pub struct AppMeta {
-    pub name: String,
-    pub base_url: String,
-}
-
-#[derive(Debug, Serialize)]
-pub struct ToolSpec {
-    pub name: String,
-    pub description: String,
-    // Nivel de risc determinat de euristici: "read" | "write" | "destructive".
-    // LLM-ul (optional, mai tarziu) poate doar RIDICA acest nivel, niciodata cobori.
-    pub risk: String,
-    pub sample_count: usize,
-    pub request: RequestTemplate,
-    pub input: InputSchema,
-    pub output: OutputSchema,
-}
-
-#[derive(Debug, Serialize)]
-pub struct RequestTemplate {
-    pub method: String,
-    pub path: String,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub static_query: BTreeMap<String, String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub static_body: Option<serde_json::Map<String, Value>>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct InputSchema {
-    pub r#type: String,
-    pub properties: BTreeMap<String, PropertySpec>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub required: Vec<String>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct PropertySpec {
-    pub r#type: String,
-    pub location: String, // "query" sau "body"
-    pub example: Value,
-}
-
-#[derive(Debug, Serialize)]
-pub struct OutputSchema {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub items_path: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub pick: Vec<String>,
 }
 
 fn infer_json_type(val: &Value) -> &'static str {
@@ -177,7 +107,8 @@ fn build_tool_name(method: &str, normalized_path: &str) -> String {
     format!("{}_{}", method.to_lowercase(), collapsed.join("_"))
 }
 
-fn infer_output_schema(entries: &[TraceEntry]) -> OutputSchema {
+/// Fields seen in list responses → a single JSONPath for `output.pick`.
+fn infer_output_pick(entries: &[TraceEntry]) -> Option<String> {
     let priority = [
         "objectID",
         "id",
@@ -216,25 +147,22 @@ fn infer_output_schema(entries: &[TraceEntry]) -> OutputSchema {
                         }
                     }
 
-                    return OutputSchema {
-                        items_path: Some(format!("$.{}[*]", k)),
-                        pick,
-                    };
+                    if pick.is_empty() {
+                        return Some(format!("$.{k}[*]"));
+                    }
+                    return Some(format!("$.{k}[*].{{{}}}", pick.join(", ")));
                 }
             }
         }
     }
 
-    OutputSchema {
-        items_path: None,
-        pick: Vec::new(),
-    }
+    None
 }
 
 // Clasifica riscul unui tool DOAR pe euristici (fara LLM).
 // Porneste de la metoda HTTP, apoi ridica daca path-ul contine cuvinte periculoase.
 // Nu coboara niciodata sub nivelul dat de metoda.
-fn classify_risk(method: &str, path: &str) -> String {
+fn classify_risk(method: &str, path: &str) -> Risk {
     let path_l = path.to_lowercase();
 
     // Cuvinte care fac o actiune distructiva/ireversibila sau cu efect extern.
@@ -242,28 +170,62 @@ fn classify_risk(method: &str, path: &str) -> String {
         "delete", "remove", "destroy", "send", "pay", "publish", "cancel", "transfer", "charge",
     ];
     if destructive_words.iter().any(|w| path_l.contains(w)) {
-        return "destructive".to_string();
+        return Risk::Destructive;
     }
 
     // Nivel de baza dupa metoda HTTP.
     match method.to_uppercase().as_str() {
-        "DELETE" => "destructive".to_string(),
+        "DELETE" => Risk::Destructive,
         "POST" | "PUT" | "PATCH" => {
             // POST pe cai de citire (search/query) ramane "read" (ex. Algolia).
             let read_words = ["search", "query", "list", "find", "lookup"];
             if read_words.iter().any(|w| path_l.contains(w)) {
-                "read".to_string()
+                Risk::Read
             } else {
-                "write".to_string()
+                Risk::Write
             }
         }
-        _ => "read".to_string(), // GET, HEAD si restul
+        _ => Risk::Read, // GET, HEAD si restul
     }
+}
+
+/// Recorder labels (`cookie`, `api_key`, …) → v0 auth kinds from issue 67.
+fn map_auth_kind(raw: &str) -> AuthKind {
+    match raw {
+        "cookie" => AuthKind::CookieSession,
+        "bearer" | "basic" | "authorization" | "api_key" => AuthKind::Bearer,
+        "oauth-pkce" | "oauth_pkce" => AuthKind::OauthPkce,
+        _ => AuthKind::None,
+    }
+}
+
+fn parse_http_method(method: &str) -> Result<HttpMethod, String> {
+    match method.to_uppercase().as_str() {
+        "GET" => Ok(HttpMethod::Get),
+        "POST" => Ok(HttpMethod::Post),
+        "PUT" => Ok(HttpMethod::Put),
+        "PATCH" => Ok(HttpMethod::Patch),
+        "DELETE" => Ok(HttpMethod::Delete),
+        "HEAD" => Ok(HttpMethod::Head),
+        other => Err(format!("unsupported HTTP method `{other}`")),
+    }
+}
+
+fn placeholder(name: &str) -> TemplateValue {
+    TemplateValue::String(format!("{{{{{name}}}}}"))
+}
+
+fn json_to_template(value: &Value) -> TemplateValue {
+    serde_json::from_value(value.clone()).unwrap_or(TemplateValue::Null)
+}
+
+fn property_schema(type_name: &str) -> Value {
+    json!({ "type": type_name })
 }
 
 // Aduna tipurile de auth vazute in trace si alege unul dominant.
 // Intoarce None daca niciun request nu avea auth.
-fn detect_auth(entries: &[TraceEntry], app_id: &str) -> Option<AuthSpec> {
+fn detect_auth(entries: &[TraceEntry], app_id: &str) -> Option<Auth> {
     // Numaram fiecare tip de auth intalnit (ignoram "none" si gol).
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     for e in entries {
@@ -275,24 +237,32 @@ fn detect_auth(entries: &[TraceEntry], app_id: &str) -> Option<AuthSpec> {
 
     // Primul CSRF intalnit in trace (toate request-urile folosesc aceeasi pereche).
     let csrf = entries.iter().find_map(|e| {
-        e.csrf.as_ref().map(|(cookie, header)| CsrfSpec {
-            from: format!("cookie:{}", cookie),
-            to: format!("header:{}", header),
+        e.csrf.as_ref().map(|(cookie, header)| Csrf {
+            from: format!("cookie:{cookie}"),
+            to: format!("header:{header}"),
         })
     });
 
-    // Tipul cel mai frecvent. Daca nu exista auth dar exista CSRF, marcam "cookie"
+    // Tipul cel mai frecvent. Daca nu exista auth dar exista CSRF, marcam cookie
     // (CSRF insoteste de regula o sesiune pe cookie), ca sa nu pierdem perechea.
-    let kind = match counts.into_iter().max_by_key(|(_, n)| *n).map(|(k, _)| k) {
+    let raw_kind = match counts.into_iter().max_by_key(|(_, n)| *n).map(|(k, _)| k) {
         Some(k) => k,
         None if csrf.is_some() => "cookie".to_string(),
         None => return None,
     };
 
-    Some(AuthSpec {
+    let kind = map_auth_kind(&raw_kind);
+    let secret_ref = if kind.needs_secret() {
+        Some(format!("keychain://app-to-mcp/{app_id}"))
+    } else {
+        None
+    };
+
+    Some(Auth {
         kind,
-        secret_ref: format!("keychain://app-to-mcp/{}", app_id),
+        login_url: None,
         csrf,
+        secret_ref,
     })
 }
 
@@ -312,7 +282,7 @@ pub fn compile_trace_to_yaml(
     let auth = detect_auth(&entries, app_id);
 
     let mut clusters: BTreeMap<(String, String, String), Vec<TraceEntry>> = BTreeMap::new();
-    let mut primary_base_url = String::new();
+    let mut primary_origin = String::new();
 
     for entry in entries {
         let Ok(parsed) = Url::parse(&entry.url) else {
@@ -323,8 +293,8 @@ pub fn compile_trace_to_yaml(
             parsed.scheme(),
             parsed.host_str().unwrap_or("localhost")
         );
-        if primary_base_url.is_empty() {
-            primary_base_url = origin.clone();
+        if primary_origin.is_empty() {
+            primary_origin = origin.clone();
         }
         let norm_path = normalize_path(parsed.path());
         clusters
@@ -360,92 +330,88 @@ pub fn compile_trace_to_yaml(
             }
         }
 
-        let mut properties = BTreeMap::new();
+        let mut input_properties = Map::new();
         let mut required = Vec::new();
-        let mut static_query = BTreeMap::new();
-        let mut static_body = serde_json::Map::new();
+        let mut query: BTreeMap<String, TemplateValue> = BTreeMap::new();
+        let mut json_body: BTreeMap<String, TemplateValue> = BTreeMap::new();
 
         for (k, vals) in query_observations {
             let unique_vals: HashSet<&String> = vals.iter().collect();
             if total > 1 && unique_vals.len() == 1 {
-                static_query.insert(k, vals[0].clone());
+                // Constant across samples → keep the literal in the call.
+                query.insert(k, TemplateValue::String(vals[0].clone()));
             } else {
                 if vals.len() == total {
-                    required.push(k.clone());
+                    required.push(Value::String(k.clone()));
                 }
-                properties.insert(
-                    k,
-                    PropertySpec {
-                        r#type: "string".to_string(),
-                        location: "query".to_string(),
-                        example: Value::String(vals.last().unwrap().clone()),
-                    },
-                );
+                input_properties.insert(k.clone(), property_schema("string"));
+                query.insert(k.clone(), placeholder(&k));
             }
         }
 
         for (k, vals) in body_observations {
             let serialized_set: HashSet<String> = vals.iter().map(|v| v.to_string()).collect();
             if total > 1 && serialized_set.len() == 1 {
-                static_body.insert(k, vals[0].clone());
+                json_body.insert(k, json_to_template(&vals[0]));
             } else {
                 if vals.len() == total {
-                    required.push(k.clone());
+                    required.push(Value::String(k.clone()));
                 }
                 let sample = vals.last().unwrap().clone();
-                properties.insert(
-                    k,
-                    PropertySpec {
-                        r#type: infer_json_type(&sample).to_string(),
-                        location: "body".to_string(),
-                        example: sample,
-                    },
-                );
+                input_properties.insert(k.clone(), property_schema(infer_json_type(&sample)));
+                // Whole-value placeholder: runtime keeps the argument's JSON type.
+                json_body.insert(k.clone(), placeholder(&k));
             }
         }
 
-        let tool_name = build_tool_name(&method, &norm_path);
-        let output_schema = infer_output_schema(&group);
-        let risk = classify_risk(&method, &norm_path);
+        let mut input = json!({
+            "type": "object",
+            "properties": input_properties,
+        });
+        if !required.is_empty() {
+            input
+                .as_object_mut()
+                .expect("input object")
+                .insert("required".to_string(), Value::Array(required));
+        }
 
-        tools.push(ToolSpec {
-            name: tool_name,
-            description: format!(
-                "{} {} (inferred from {} trace samples)",
-                method, norm_path, total
-            ),
-            risk,
-            sample_count: total,
-            request: RequestTemplate {
-                method: method.clone(),
-                path: norm_path,
-                static_query,
-                static_body: if static_body.is_empty() {
-                    None
-                } else {
-                    Some(static_body)
-                },
+        let http = HttpCall {
+            method: parse_http_method(&method)?,
+            path: norm_path.clone(),
+            query: if query.is_empty() { None } else { Some(query) },
+            json: if json_body.is_empty() {
+                None
+            } else {
+                Some(TemplateValue::Object(json_body))
             },
-            input: InputSchema {
-                r#type: "object".to_string(),
-                properties,
-                required,
-            },
-            output: output_schema,
+            form: None,
+        };
+
+        tools.push(Tool {
+            name: build_tool_name(&method, &norm_path),
+            description: format!("{method} {norm_path} (inferred from {total} trace samples)"),
+            risk: classify_risk(&method, &norm_path),
+            input,
+            call: Call::Http { http },
+            output: infer_output_pick(&group).map(|pick| Output { pick }),
+            fallback: None,
+            test: None,
         });
     }
 
     let spec = AppSpec {
-        version: "0.1".to_string(),
-        app: AppMeta {
+        spec: SpecVersion::V0,
+        app: App {
+            id: app_id.to_string(),
             name: app_id.to_string(),
-            base_url: primary_base_url,
+            origin: primary_origin,
+            version: 1,
         },
         auth,
         tools,
     };
 
-    let yaml_out = serde_yaml::to_string(&spec)?;
+    let yaml_out = spec.to_yaml()?;
     std::fs::write(out_path, yaml_out)?;
     println!(
         "Compilat cu succes {} tool-uri in {}!",
@@ -459,36 +425,49 @@ pub fn compile_trace_to_yaml(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use app_to_mcp_spec::lint_yaml;
 
     #[test]
     fn risk_get_is_read() {
-        assert_eq!(classify_risk("GET", "/api/users"), "read");
+        assert_eq!(classify_risk("GET", "/api/users"), Risk::Read);
     }
 
     #[test]
     fn risk_post_search_stays_read() {
         // Un POST de cautare nu modifica nimic -> read (ex. Algolia).
-        assert_eq!(classify_risk("POST", "/1/indexes/Item_dev/query"), "read");
-        assert_eq!(classify_risk("POST", "/api/search"), "read");
+        assert_eq!(
+            classify_risk("POST", "/1/indexes/Item_dev/query"),
+            Risk::Read
+        );
+        assert_eq!(classify_risk("POST", "/api/search"), Risk::Read);
     }
 
     #[test]
     fn risk_post_create_is_write() {
-        assert_eq!(classify_risk("POST", "/api/v2/invoices"), "write");
-        assert_eq!(classify_risk("PUT", "/api/users/42"), "write");
+        assert_eq!(classify_risk("POST", "/api/v2/invoices"), Risk::Write);
+        assert_eq!(classify_risk("PUT", "/api/users/42"), Risk::Write);
     }
 
     #[test]
     fn risk_delete_is_destructive() {
-        assert_eq!(classify_risk("DELETE", "/api/users/42"), "destructive");
+        assert_eq!(classify_risk("DELETE", "/api/users/42"), Risk::Destructive);
     }
 
     #[test]
     fn risk_dangerous_words_raise_to_destructive() {
         // Cuvintele periculoase in path ridica nivelul chiar si pe POST.
-        assert_eq!(classify_risk("POST", "/api/invoices/send"), "destructive");
-        assert_eq!(classify_risk("POST", "/api/payments/pay"), "destructive");
-        assert_eq!(classify_risk("POST", "/api/posts/publish"), "destructive");
+        assert_eq!(
+            classify_risk("POST", "/api/invoices/send"),
+            Risk::Destructive
+        );
+        assert_eq!(
+            classify_risk("POST", "/api/payments/pay"),
+            Risk::Destructive
+        );
+        assert_eq!(
+            classify_risk("POST", "/api/posts/publish"),
+            Risk::Destructive
+        );
     }
 
     #[test]
@@ -503,5 +482,106 @@ mod tests {
     #[test]
     fn path_numeric_id_is_normalized() {
         assert_eq!(normalize_path("/api/users/12345"), "/api/users/{id}");
+    }
+
+    #[test]
+    fn recorder_auth_labels_map_to_v0_kinds() {
+        assert_eq!(map_auth_kind("cookie"), AuthKind::CookieSession);
+        assert_eq!(map_auth_kind("bearer"), AuthKind::Bearer);
+        assert_eq!(map_auth_kind("api_key"), AuthKind::Bearer);
+        assert_eq!(map_auth_kind("none"), AuthKind::None);
+    }
+
+    #[test]
+    fn compiled_trace_round_trips_through_the_shared_spec() {
+        let dir = std::env::temp_dir().join("app-to-mcp-compile-align");
+        let _ = std::fs::create_dir_all(&dir);
+        let trace_path = dir.join("trace.json");
+        let spec_path = dir.join("app-spec.yaml");
+
+        let trace = json!([
+            {
+                "request_id": "1",
+                "method": "GET",
+                "url": "https://crm.example/api/v2/customers?q=acme&size=20",
+                "headers": {},
+                "post_data": null,
+                "response": {
+                    "status": 200,
+                    "mime_type": "application/json",
+                    "headers": {},
+                    "body": "{\"items\":[{\"id\":\"1\",\"name\":\"Acme\",\"email\":\"a@x\"}]}"
+                },
+                "auth_kind": "cookie",
+                "csrf": ["XSRF-TOKEN", "X-XSRF-TOKEN"]
+            },
+            {
+                "request_id": "2",
+                "method": "GET",
+                "url": "https://crm.example/api/v2/customers?q=beta&size=20",
+                "headers": {},
+                "post_data": null,
+                "response": {
+                    "status": 200,
+                    "mime_type": "application/json",
+                    "headers": {},
+                    "body": "{\"items\":[{\"id\":\"2\",\"name\":\"Beta\",\"email\":\"b@x\"}]}"
+                },
+                "auth_kind": "cookie",
+                "csrf": ["XSRF-TOKEN", "X-XSRF-TOKEN"]
+            },
+            {
+                "request_id": "3",
+                "method": "POST",
+                "url": "https://crm.example/api/v2/invoices",
+                "headers": {},
+                "post_data": "{\"customerId\":\"1\",\"total\":10.5,\"currency\":\"EUR\",\"status\":\"draft\"}",
+                "response": {
+                    "status": 201,
+                    "mime_type": "application/json",
+                    "headers": {},
+                    "body": "{\"id\":\"inv-1\"}"
+                },
+                "auth_kind": "cookie",
+                "csrf": ["XSRF-TOKEN", "X-XSRF-TOKEN"]
+            }
+        ]);
+        std::fs::write(&trace_path, serde_json::to_string_pretty(&trace).unwrap()).unwrap();
+
+        compile_trace_to_yaml(trace_path.to_str().unwrap(), spec_path.to_str().unwrap())
+            .expect("compile");
+
+        let yaml = std::fs::read_to_string(&spec_path).unwrap();
+        let spec = AppSpec::from_yaml(&yaml).expect("parser accepts compiler output");
+        assert_eq!(spec.spec, SpecVersion::V0);
+        assert_eq!(spec.app.origin, "https://crm.example");
+        assert_eq!(spec.app.version, 1);
+        assert_eq!(
+            spec.auth.as_ref().map(|auth| auth.kind),
+            Some(AuthKind::CookieSession)
+        );
+        assert!(
+            lint_yaml(&yaml).expect("yaml").is_empty(),
+            "compiler output must lint clean:\n{yaml}"
+        );
+
+        // size is constant across samples → literal; q varies → {{q}}
+        let search = spec
+            .tools
+            .iter()
+            .find(|tool| tool.name.contains("customers"))
+            .expect("customers tool");
+        match &search.call {
+            Call::Http { http } => {
+                let query = http.query.as_ref().expect("query");
+                assert_eq!(query.get("q"), Some(&TemplateValue::String("{{q}}".into())));
+                assert_eq!(query.get("size"), Some(&TemplateValue::String("20".into())));
+            }
+            other => panic!("expected http call, got {other:?}"),
+        }
+        assert_eq!(
+            search.output.as_ref().map(|output| output.pick.as_str()),
+            Some("$.items[*].{id, name, email}")
+        );
     }
 }
