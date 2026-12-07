@@ -18,9 +18,13 @@ license = "MIT"
 [workspace.dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
-# TODO(radu): decomenteaza cand un crate foloseste serde/serde_json
-# serde = { version = "1", features = ["derive"] }
-# serde_json = "1"
+# Same serde_yaml the recorder prototype already uses, so both halves of the
+# workspace parse YAML with one dependency.
+jsonschema = { version = "0.64", default-features = false }
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -35,6 +39,9 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+# Compile into the shared v0 format from issue 67, so lint/runtime read the
+# same YAML the recorder/compiler write.
+app-to-mcp-spec = { path = "crates/spec" }
 base64 = "0.23.1"
 chromiumoxide = "0.9.1"
 futures = "0.3.34"

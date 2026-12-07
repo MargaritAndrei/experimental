@@ -15,7 +15,8 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 # TODO(radu): decomenteaza fiecare crate cand il apelezi din main.rs
-# app-to-mcp-spec = { path = "../crates/spec" }
+# Issue 67: `app-to-mcp lint` valideaza spec-ul prin acest crate.
+app-to-mcp-spec = { path = "../crates/spec" }
 # app-to-mcp-record = { path = "../crates/record" }
 # app-to-mcp-compile = { path = "../crates/compile" }
 # app-to-mcp-runtime = { path = "../crates/runtime" }
