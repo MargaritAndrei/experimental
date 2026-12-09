@@ -1,11 +1,372 @@
-//! `app-to-mcp-compile` crate.
+//! Compiler (#70, #71, #72): turns a recorded trace into a `spec::AppSpec`.
+//!
+//! It clusters requests by (method, origin, templated path), infers which body
+//! and query fields vary (tool inputs) versus stay constant (baked into the
+//! call), classifies risk by heuristics, detects auth and CSRF, and reads the
+//! response to pick the main result array. The output is the shared spec model,
+//! so the runtime (#73) serves exactly what this emits.
 
-use thiserror::Error;
+use std::collections::{BTreeMap, HashSet};
 
-#[derive(Debug, Error)]
+use app_to_mcp_record::TraceEntry;
+use app_to_mcp_spec::{
+    App, AppSpec, Auth, AuthKind, Call, Csrf, HttpCall, HttpMethod, Output, Risk, SpecVersion,
+    TemplateValue, Tool,
+};
+use serde_json::{Value, json};
+use url::Url;
+
+#[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("not yet implemented: {0}")]
-    Unimplemented(&'static str),
+    #[error("trace is empty")]
+    EmptyTrace,
+    #[error("failed to read {path}: {source}")]
+    Read {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("invalid trace JSON: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+/// Compile a trace file on disk into an `AppSpec`.
+pub fn compile_path(trace_path: &str) -> Result<AppSpec, Error> {
+    let raw = std::fs::read_to_string(trace_path).map_err(|source| Error::Read {
+        path: trace_path.to_string(),
+        source,
+    })?;
+    let entries: Vec<TraceEntry> = serde_json::from_str(&raw)?;
+    compile(entries)
+}
+
+/// Compile recorded entries into an `AppSpec`.
+pub fn compile(entries: Vec<TraceEntry>) -> Result<AppSpec, Error> {
+    if entries.is_empty() {
+        return Err(Error::EmptyTrace);
+    }
+
+    let app_id = "recorded-web-app";
+    let auth = detect_auth(&entries, app_id);
+
+    // Cluster by (method, origin, normalized path).
+    let mut clusters: BTreeMap<(String, String, String), Vec<TraceEntry>> = BTreeMap::new();
+    let mut origin = String::new();
+
+    for entry in entries {
+        let Ok(parsed) = Url::parse(&entry.url) else {
+            continue;
+        };
+        let this_origin = format!(
+            "{}://{}",
+            parsed.scheme(),
+            parsed.host_str().unwrap_or("localhost")
+        );
+        if origin.is_empty() {
+            origin = this_origin.clone();
+        }
+        let norm_path = normalize_path(parsed.path());
+        clusters
+            .entry((entry.method.clone(), this_origin, norm_path))
+            .or_default()
+            .push(entry);
+    }
+
+    let mut tools = Vec::new();
+
+    for ((method, _origin, norm_path), group) in clusters {
+        let total = group.len();
+
+        // Observed values per query key and per JSON body field.
+        let mut query_obs: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut body_obs: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+
+        for item in &group {
+            if let Ok(parsed) = Url::parse(&item.url) {
+                for (k, v) in parsed.query_pairs() {
+                    query_obs
+                        .entry(k.into_owned())
+                        .or_default()
+                        .push(v.into_owned());
+                }
+            }
+            if let Some(post_str) = &item.post_data
+                && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(post_str)
+            {
+                for (k, v) in map {
+                    body_obs.entry(k).or_default().push(v);
+                }
+            }
+        }
+
+        // input JSON Schema properties + required, plus call query/json templates.
+        let mut props = serde_json::Map::new();
+        let mut required: Vec<String> = Vec::new();
+        let mut query_tmpl: BTreeMap<String, TemplateValue> = BTreeMap::new();
+        let mut json_tmpl: BTreeMap<String, TemplateValue> = BTreeMap::new();
+
+        // Query params: constant -> baked literal; varying -> {{var}} + input prop.
+        for (k, vals) in query_obs {
+            let unique: HashSet<&String> = vals.iter().collect();
+            if total > 1 && unique.len() == 1 {
+                query_tmpl.insert(k, TemplateValue::String(vals[0].clone()));
+            } else {
+                if vals.len() == total {
+                    required.push(k.clone());
+                }
+                props.insert(k.clone(), json!({"type": "string"}));
+                query_tmpl.insert(k.clone(), TemplateValue::String(format!("{{{{{k}}}}}")));
+            }
+        }
+
+        // Body fields: constant -> baked literal; varying -> {{var}} + typed input prop.
+        for (k, vals) in body_obs {
+            let serialized: HashSet<String> = vals.iter().map(|v| v.to_string()).collect();
+            if total > 1 && serialized.len() == 1 {
+                json_tmpl.insert(k, value_to_template(&vals[0]));
+            } else {
+                if vals.len() == total {
+                    required.push(k.clone());
+                }
+                let sample = vals.last().unwrap();
+                props.insert(k.clone(), json!({"type": infer_json_type(sample)}));
+                json_tmpl.insert(k.clone(), TemplateValue::String(format!("{{{{{k}}}}}")));
+            }
+        }
+
+        let input = build_input_schema(props, &required);
+        let http = HttpCall {
+            method: http_method(&method),
+            path: norm_path.clone(),
+            query: if query_tmpl.is_empty() {
+                None
+            } else {
+                Some(query_tmpl)
+            },
+            json: if json_tmpl.is_empty() {
+                None
+            } else {
+                Some(TemplateValue::Object(json_tmpl))
+            },
+            form: None,
+        };
+
+        tools.push(Tool {
+            name: build_tool_name(&method, &norm_path),
+            description: format!("{method} {norm_path} (inferred from {total} trace samples)"),
+            risk: classify_risk(&method, &norm_path),
+            input,
+            call: Call::Http { http },
+            output: infer_output(&group),
+            fallback: None,
+            test: None,
+        });
+    }
+
+    Ok(AppSpec {
+        spec: SpecVersion::V0,
+        app: App {
+            id: app_id.to_string(),
+            name: app_id.to_string(),
+            origin,
+            version: 1,
+        },
+        auth,
+        tools,
+    })
+}
+
+fn build_input_schema(props: serde_json::Map<String, Value>, required: &[String]) -> Value {
+    let mut schema = serde_json::Map::new();
+    schema.insert("type".to_string(), json!("object"));
+    schema.insert("properties".to_string(), Value::Object(props));
+    if !required.is_empty() {
+        let mut req = required.to_vec();
+        req.sort();
+        req.dedup();
+        schema.insert("required".to_string(), json!(req));
+    }
+    Value::Object(schema)
+}
+
+fn value_to_template(v: &Value) -> TemplateValue {
+    match v {
+        Value::Null => TemplateValue::Null,
+        Value::Bool(b) => TemplateValue::Bool(*b),
+        Value::Number(n) => TemplateValue::Number(n.clone()),
+        Value::String(s) => TemplateValue::String(s.clone()),
+        Value::Array(a) => TemplateValue::Array(a.iter().map(value_to_template).collect()),
+        Value::Object(o) => TemplateValue::Object(
+            o.iter()
+                .map(|(k, v)| (k.clone(), value_to_template(v)))
+                .collect(),
+        ),
+    }
+}
+
+fn infer_json_type(val: &Value) -> &'static str {
+    match val {
+        Value::String(_) => "string",
+        Value::Number(n) => {
+            if n.is_i64() || n.is_u64() {
+                "integer"
+            } else {
+                "number"
+            }
+        }
+        Value::Bool(_) => "boolean",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+        Value::Null => "string",
+    }
+}
+
+fn http_method(method: &str) -> HttpMethod {
+    match method.to_uppercase().as_str() {
+        "GET" => HttpMethod::Get,
+        "PUT" => HttpMethod::Put,
+        "PATCH" => HttpMethod::Patch,
+        "DELETE" => HttpMethod::Delete,
+        "HEAD" => HttpMethod::Head,
+        _ => HttpMethod::Post,
+    }
+}
+
+// Risc pe euristici: metoda HTTP, apoi ridicat de cuvinte periculoase in path.
+fn classify_risk(method: &str, path: &str) -> Risk {
+    let path_l = path.to_lowercase();
+    let destructive = [
+        "delete", "remove", "destroy", "send", "pay", "publish", "cancel", "transfer", "charge",
+    ];
+    if destructive.iter().any(|w| path_l.contains(w)) {
+        return Risk::Destructive;
+    }
+    match method.to_uppercase().as_str() {
+        "DELETE" => Risk::Destructive,
+        "POST" | "PUT" | "PATCH" => {
+            let read_words = ["search", "query", "list", "find", "lookup"];
+            if read_words.iter().any(|w| path_l.contains(w)) {
+                Risk::Read
+            } else {
+                Risk::Write
+            }
+        }
+        _ => Risk::Read,
+    }
+}
+
+fn is_dynamic_segment(seg: &str) -> bool {
+    if seg.is_empty() {
+        return false;
+    }
+    if seg.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    if seg.len() >= 16 && seg.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
+        return true;
+    }
+    false
+}
+
+fn normalize_path(path: &str) -> String {
+    let segments: Vec<String> = path
+        .split('/')
+        .enumerate()
+        .map(|(idx, seg)| {
+            if idx > 1 && is_dynamic_segment(seg) {
+                "{id}".to_string()
+            } else {
+                seg.to_string()
+            }
+        })
+        .collect();
+    segments.join("/")
+}
+
+fn build_tool_name(method: &str, normalized_path: &str) -> String {
+    let clean_path: String = normalized_path
+        .trim_matches('/')
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+
+    let collapsed: Vec<&str> = clean_path.split('_').filter(|s| !s.is_empty()).collect();
+    format!("{}_{}", method.to_lowercase(), collapsed.join("_"))
+}
+
+fn infer_output(entries: &[TraceEntry]) -> Option<Output> {
+    for entry in entries {
+        let Some(resp) = &entry.response else {
+            continue;
+        };
+        let Some(body_str) = &resp.body else { continue };
+        let Ok(json_val) = serde_json::from_str::<Value>(body_str) else {
+            continue;
+        };
+
+        if let Some(obj) = json_val.as_object() {
+            for (k, v) in obj {
+                if v.as_array().and_then(|arr| arr.first()).is_some() {
+                    return Some(Output {
+                        pick: format!("$.{k}[*]"),
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+// Mapeaza eticheta de auth din trace la AuthKind-ul din spec.
+// Modelul spec n-are inca `api_key`; pana il adauga Radu, api_key -> None.
+fn map_auth_kind(label: &str) -> AuthKind {
+    match label {
+        "bearer" => AuthKind::Bearer,
+        "cookie" => AuthKind::CookieSession,
+        // TODO(radu): adauga AuthKind::ApiKey in crates/spec; pana atunci api_key -> None.
+        _ => AuthKind::None,
+    }
+}
+
+fn detect_auth(entries: &[TraceEntry], app_id: &str) -> Option<Auth> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for e in entries {
+        if e.auth_kind.is_empty() || e.auth_kind == "none" {
+            continue;
+        }
+        *counts.entry(e.auth_kind.clone()).or_default() += 1;
+    }
+
+    let csrf = entries.iter().find_map(|e| {
+        e.csrf.as_ref().map(|(cookie, header)| Csrf {
+            from: format!("cookie:{cookie}"),
+            to: format!("header:{header}"),
+        })
+    });
+
+    let label = match counts.into_iter().max_by_key(|(_, n)| *n).map(|(k, _)| k) {
+        Some(k) => k,
+        None if csrf.is_some() => "cookie".to_string(),
+        None => return None,
+    };
+
+    let kind = map_auth_kind(&label);
+    Some(Auth {
+        kind,
+        login_url: None,
+        csrf,
+        secret_ref: if kind.needs_secret() {
+            Some(format!("keychain://app-to-mcp/{app_id}"))
+        } else {
+            None
+        },
+    })
 }
 
 #[cfg(test)]
@@ -13,8 +374,53 @@ mod tests {
     use super::*;
 
     #[test]
-    fn error_displays_message() {
-        let err = Error::Unimplemented("compile");
-        assert_eq!(err.to_string(), "not yet implemented: compile");
+    fn risk_get_is_read() {
+        assert_eq!(classify_risk("GET", "/api/users"), Risk::Read);
+    }
+
+    #[test]
+    fn risk_post_search_stays_read() {
+        assert_eq!(
+            classify_risk("POST", "/1/indexes/Item_dev/query"),
+            Risk::Read
+        );
+    }
+
+    #[test]
+    fn risk_post_create_is_write() {
+        assert_eq!(classify_risk("POST", "/api/v2/invoices"), Risk::Write);
+    }
+
+    #[test]
+    fn risk_delete_is_destructive() {
+        assert_eq!(classify_risk("DELETE", "/api/users/42"), Risk::Destructive);
+    }
+
+    #[test]
+    fn risk_send_word_is_destructive() {
+        assert_eq!(
+            classify_risk("POST", "/api/invoices/send"),
+            Risk::Destructive
+        );
+    }
+
+    #[test]
+    fn version_segment_not_normalized() {
+        assert_eq!(
+            normalize_path("/1/indexes/Item_dev/query"),
+            "/1/indexes/Item_dev/query"
+        );
+    }
+
+    #[test]
+    fn numeric_id_normalized() {
+        assert_eq!(normalize_path("/api/users/12345"), "/api/users/{id}");
+    }
+
+    #[test]
+    fn api_key_maps_to_none_for_now() {
+        assert_eq!(map_auth_kind("api_key"), AuthKind::None);
+        assert_eq!(map_auth_kind("bearer"), AuthKind::Bearer);
+        assert_eq!(map_auth_kind("cookie"), AuthKind::CookieSession);
     }
 }
