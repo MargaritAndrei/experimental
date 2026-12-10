@@ -5,5 +5,17 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+app-to-mcp-secrets = { path = "../secrets" }
+app-to-mcp-spec = { path = "../spec" }
+jsonschema.workspace = true
+reqwest.workspace = true
+rmcp.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
-# tracing.workspace = true  # TODO(radu): decomenteaza cand folosesti tracing in acest crate
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+wiremock = "0.6"

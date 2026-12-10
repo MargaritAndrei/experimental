@@ -2,7 +2,7 @@
 
 > Show it an app once, get a typed MCP server for it.
 
-**Status:** M0 workspace skeleton (Rust scaffolding). Roadmap: [`app-to-mcp` issues](https://github.com/xoriors/experimental/issues?q=label%3Aapp-to-mcp).
+**Status:** M0 foundations + M1 web compiler on the fork; M2 runtime `serve` (stdio) in progress. Roadmap: [`app-to-mcp` issues](https://github.com/xoriors/experimental/issues?q=label%3Aapp-to-mcp).
 
 Most apps have no MCP server. Today an agent works with them by computer use: take a screenshot, have a vision model read it, guess where to click, repeat. Each step takes seconds and burns tokens, and it breaks whenever the layout changes.
 
@@ -58,10 +58,50 @@ More diagrams: [`docs/architecture.md`](./docs/architecture.md) · Spec example:
 Aimed at internal tools, B2B apps and the user's own accounts. Not a scraper. Respect each site's terms of service. Screen and page content is treated as untrusted input (prompt injection), and destructive tools need an explicit approval.
 
 ## Development
-    cd app-to-mcp
-    cargo fmt --all -- --check
-    cargo clippy --workspace --all-targets -- -D warnings
-    cargo test --workspace
-    cargo run -p app-to-mcp -- --help
 
-The recorder + compiler prototype (issues 69-72) still lives in `src/` as the root package `app-to-mcp-prototype`, until it moves into `crates/record` and `crates/compile`. `cargo run` records a session into `trace.json`; `cargo run -- compile` turns it into `app-spec.yaml`.
+```bash
+cd app-to-mcp
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo run -p app-to-mcp -- --help
+```
+
+### Record → compile → lint → test → serve
+
+```bash
+cargo run -p app-to-mcp -- record https://example.com
+cargo run -p app-to-mcp -- compile trace.json
+# Writes app-spec.yaml and traces/<tool>.0.json (replay fixtures).
+cargo run -p app-to-mcp -- lint app-spec.yaml
+# Offline: mock each test.replay fixture and check request shape (#74).
+cargo run -p app-to-mcp -- test app-spec.yaml
+# Live: read-only tools against the real origin; drift sets status: degraded.
+# cargo run -p app-to-mcp -- test app-spec.yaml --live
+# Blocks on stdio as an MCP server (issue #73). Destructive tools need:
+# APP_TO_MCP_ALLOW_DESTRUCTIVE=1
+cargo run -p app-to-mcp -- serve app-spec.yaml
+```
+
+`test` writes `test-results.json` next to the spec (mode, per-tool pass/fail, `degraded`). The cockpit (#76) will read that file for passing/failing pills; this slice only ships the JSON. Schedule live runs yourself (cron / CI) — there is no built-in scheduler yet. GraphQL and UI tools are skipped with a message, same as `serve`.
+
+Workspace layout: `crates/{spec,record,compile,llm,secrets,runtime,verify,…}` + `cli/`.
+
+### Connect `serve` in Cursor (stdio)
+
+Add an MCP server entry (absolute paths):
+
+```json
+{
+  "mcpServers": {
+    "app-to-mcp": {
+      "command": "/absolute/path/to/target/debug/app-to-mcp",
+      "args": ["serve", "/absolute/path/to/app-spec.yaml"]
+    }
+  }
+}
+```
+
+Build the binary first with `cargo build -p app-to-mcp`. Then in Cursor: confirm the tools from the spec appear, call a `read` tool, and check the projected JSON. Repeat smoke checks in Claude Desktop / Claude Code with the same stdio command when you are ready to tick the #73 client checklist.
+
+Streamable HTTP transport and the full security policy (#82) are not in this slice yet.
