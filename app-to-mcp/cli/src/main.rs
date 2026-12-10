@@ -54,13 +54,38 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Command::Record { target } => info!(%target, "record: not yet implemented"),
-        Command::Compile { trace } => info!(?trace, "compile: not yet implemented"),
+        Command::Record { target } => record_trace(&target)?,
+        Command::Compile { trace } => compile_trace(&trace)?,
         Command::Serve { spec } => info!(?spec, "serve: not yet implemented"),
         Command::Lint { spec } => lint_spec(&spec)?,
         Command::Test { spec } => info!(?spec, "test: not yet implemented"),
     }
 
+    Ok(())
+}
+
+/// Record a web session into `trace.json` (#69). Runs its own tokio runtime so
+/// the rest of the CLI stays sync.
+fn record_trace(target: &str) -> Result<()> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let entries = runtime
+        .block_on(app_to_mcp_record::record(target))
+        .map_err(|e| anyhow::anyhow!("record failed: {e}"))?;
+    let json = serde_json::to_string_pretty(&entries)?;
+    std::fs::write("trace.json", json)?;
+    println!("Salvat {} intrari in trace.json", entries.len());
+    Ok(())
+}
+
+/// Compile a trace into an app spec, write `app-spec.yaml`, and lint it (#70-72).
+fn compile_trace(trace: &Path) -> Result<()> {
+    let spec = app_to_mcp_compile::compile_path(&trace.display().to_string())
+        .map_err(|e| anyhow::anyhow!("compile failed: {e}"))?;
+    let yaml = spec
+        .to_yaml()
+        .map_err(|e| anyhow::anyhow!("serialize failed: {e}"))?;
+    std::fs::write("app-spec.yaml", &yaml)?;
+    println!("Compilat {} tool-uri in app-spec.yaml", spec.tools.len());
     Ok(())
 }
 
