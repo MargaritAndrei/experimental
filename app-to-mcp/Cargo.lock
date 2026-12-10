@@ -93,6 +93,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "app-to-mcp-compile",
+ "app-to-mcp-llm",
  "app-to-mcp-record",
  "app-to-mcp-spec",
  "clap",
@@ -126,6 +127,16 @@ dependencies = [
 name = "app-to-mcp-heal"
 version = "0.1.0"
 dependencies = [
+ "thiserror",
+]
+
+[[package]]
+name = "app-to-mcp-llm"
+version = "0.1.0"
+dependencies = [
+ "app-to-mcp-spec",
+ "serde",
+ "serde_json",
  "thiserror",
 ]
 

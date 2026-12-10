@@ -4,6 +4,7 @@ members = [
     "crates/spec",
     "crates/record",
     "crates/compile",
+    "crates/llm",
     "crates/runtime",
     "crates/heal",
     "crates/cockpit",
