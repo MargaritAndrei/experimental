@@ -10,8 +10,8 @@ use std::collections::{BTreeMap, HashSet};
 
 use app_to_mcp_record::TraceEntry;
 use app_to_mcp_spec::{
-    App, AppSpec, Auth, AuthKind, Call, Csrf, HttpCall, HttpMethod, Output, Risk, SpecVersion,
-    TemplateValue, Tool,
+    App, AppSpec, Auth, AuthKind, Call, Csrf, HttpCall, HttpMethod, Output, Refresh, Risk,
+    SpecVersion, TemplateValue, Tool,
 };
 use serde_json::{Value, json};
 use url::Url;
@@ -366,7 +366,43 @@ fn detect_auth(entries: &[TraceEntry], app_id: &str) -> Option<Auth> {
         } else {
             None
         },
+        refresh: detect_refresh(entries),
     })
+}
+
+// Detecteaza call-ul de refresh (#71): daca o cerere a primit 401, cautam un
+// call care REINNOIESTE tokenul -- un path care contine refresh/token/renew pe
+// un endpoint de auth. Salvam doar metoda + path, niciodata tokenul intors.
+fn detect_refresh(entries: &[TraceEntry]) -> Option<Refresh> {
+    // A existat un 401 in trace? Fara el nu avem semnal de expirare.
+    let saw_401 = entries.iter().any(|e| {
+        e.response
+            .as_ref()
+            .map(|r| r.status == 401)
+            .unwrap_or(false)
+    });
+    if !saw_401 {
+        return None;
+    }
+
+    // Cautam un call al carui path arata ca o reinnoire de credential.
+    let refresh_words = ["refresh", "renew", "token", "oauth", "session"];
+    for e in entries {
+        let Ok(parsed) = Url::parse(&e.url) else {
+            continue;
+        };
+        let path = parsed.path().to_lowercase();
+        let is_refreshy = refresh_words.iter().any(|w| path.contains(w));
+        // Reinnoirea e un POST/PUT pe un endpoint de auth, nu un GET de date.
+        let is_write = matches!(e.method.to_uppercase().as_str(), "POST" | "PUT");
+        if is_refreshy && is_write {
+            return Some(Refresh {
+                method: http_method(&e.method),
+                path: parsed.path().to_string(),
+            });
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -422,5 +458,53 @@ mod tests {
         assert_eq!(map_auth_kind("api_key"), AuthKind::None);
         assert_eq!(map_auth_kind("bearer"), AuthKind::Bearer);
         assert_eq!(map_auth_kind("cookie"), AuthKind::CookieSession);
+    }
+
+    fn entry(method: &str, url: &str, status: Option<i64>) -> TraceEntry {
+        TraceEntry {
+            request_id: url.to_string(),
+            method: method.to_string(),
+            url: url.to_string(),
+            headers: std::collections::HashMap::new(),
+            post_data: None,
+            response: status.map(|s| app_to_mcp_record::CapturedResponse {
+                status: s,
+                mime_type: "application/json".to_string(),
+                headers: std::collections::HashMap::new(),
+                body: None,
+            }),
+            auth_kind: "none".to_string(),
+            csrf: None,
+        }
+    }
+
+    #[test]
+    fn refresh_detected_after_401() {
+        let entries = vec![
+            entry("GET", "https://api.example/data", Some(401)),
+            entry("POST", "https://api.example/auth/refresh", Some(200)),
+        ];
+        let r = detect_refresh(&entries).expect("refresh call found");
+        assert_eq!(r.method, HttpMethod::Post);
+        assert_eq!(r.path, "/auth/refresh");
+    }
+
+    #[test]
+    fn no_refresh_without_a_401() {
+        let entries = vec![
+            entry("GET", "https://api.example/data", Some(200)),
+            entry("POST", "https://api.example/auth/refresh", Some(200)),
+        ];
+        assert!(detect_refresh(&entries).is_none());
+    }
+
+    #[test]
+    fn get_is_not_a_refresh_call() {
+        // A GET to a token endpoint is reading, not renewing.
+        let entries = vec![
+            entry("GET", "https://api.example/data", Some(401)),
+            entry("GET", "https://api.example/token/info", Some(200)),
+        ];
+        assert!(detect_refresh(&entries).is_none());
     }
 }

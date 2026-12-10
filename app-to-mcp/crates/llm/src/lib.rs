@@ -400,6 +400,7 @@ mod tests {
                 login_url: None,
                 csrf: None,
                 secret_ref: None,
+                refresh: None,
             }),
             tools: vec![tool(
                 "get_api_users",

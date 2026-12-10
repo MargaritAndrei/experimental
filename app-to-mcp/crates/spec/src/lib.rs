@@ -17,7 +17,7 @@ mod template;
 pub use lint::{lint_path, lint_yaml, Finding, FindingKind};
 pub use model::{
     App, AppSpec, Auth, AuthKind, Call, Csrf, Fallback, GraphqlCall, HttpCall, HttpMethod, Output,
-    Replay, Risk, SpecVersion, Tool, UiCall,
+    Refresh, Replay, Risk, SpecVersion, Tool, UiCall,
 };
 pub use schema::spec_json_schema;
 pub use template::{render, TemplateValue};

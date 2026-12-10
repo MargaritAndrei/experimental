@@ -348,3 +348,119 @@ pub async fn record(start_url: &str) -> Result<Vec<TraceEntry>, Box<dyn std::err
 
     Ok(final_records)
 }
+
+/// A leaked secret found in a trace that is about to be committed (#71, last
+/// box: never write cookies into traces committed to git). `where_` is a short
+/// path like `entry[3].headers.Cookie`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraceLeak {
+    pub where_: String,
+    pub reason: String,
+}
+
+/// Audit a trace for secrets the recorder's redaction should have removed. The
+/// recorder redacts as it captures, so a clean recording returns an empty list;
+/// this is the guard for a hand-edited or older trace, and the CLI / a CI check
+/// can refuse to commit when it returns anything.
+///
+/// It reads only what is already in the trace. It flags a `Cookie` /
+/// `Set-Cookie` / `Authorization` header whose value is not `[REDACTED]`, and a
+/// body that still carries a `Set-Cookie`-shaped line.
+pub fn audit_trace(entries: &[TraceEntry]) -> Vec<TraceLeak> {
+    let mut leaks = Vec::new();
+    let sensitive_headers = ["cookie", "set-cookie", "authorization", "x-api-key"];
+
+    for (i, entry) in entries.iter().enumerate() {
+        for (name, value) in &entry.headers {
+            if sensitive_headers.contains(&name.to_lowercase().as_str()) && value != "[REDACTED]" {
+                leaks.push(TraceLeak {
+                    where_: format!("entry[{i}].headers.{name}"),
+                    reason: format!("unredacted `{name}` header in a trace"),
+                });
+            }
+        }
+        if let Some(resp) = &entry.response {
+            for (name, value) in &resp.headers {
+                if name.to_lowercase() == "set-cookie" && value != "[REDACTED]" {
+                    leaks.push(TraceLeak {
+                        where_: format!("entry[{i}].response.headers.{name}"),
+                        reason: "unredacted `Set-Cookie` in a response".to_string(),
+                    });
+                }
+            }
+            if let Some(body) = &resp.body
+                && body.to_lowercase().contains("set-cookie:")
+            {
+                leaks.push(TraceLeak {
+                    where_: format!("entry[{i}].response.body"),
+                    reason: "response body contains a Set-Cookie line".to_string(),
+                });
+            }
+        }
+    }
+    leaks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn resp(headers: &[(&str, &str)]) -> CapturedResponse {
+        CapturedResponse {
+            status: 200,
+            mime_type: "application/json".to_string(),
+            headers: headers
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            body: None,
+        }
+    }
+
+    fn entry(headers: &[(&str, &str)], response: Option<CapturedResponse>) -> TraceEntry {
+        TraceEntry {
+            request_id: "r".to_string(),
+            method: "GET".to_string(),
+            url: "https://x.example/a".to_string(),
+            headers: headers
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            post_data: None,
+            response,
+            auth_kind: "none".to_string(),
+            csrf: None,
+        }
+    }
+
+    #[test]
+    fn redacted_trace_is_clean() {
+        let entries = vec![entry(
+            &[("Cookie", "[REDACTED]"), ("Accept", "application/json")],
+            Some(resp(&[("Set-Cookie", "[REDACTED]")])),
+        )];
+        assert!(audit_trace(&entries).is_empty());
+    }
+
+    #[test]
+    fn unredacted_cookie_header_is_flagged() {
+        let entries = vec![entry(&[("Cookie", "session=abc123")], None)];
+        let leaks = audit_trace(&entries);
+        assert_eq!(leaks.len(), 1);
+        assert!(leaks[0].where_.contains("Cookie"));
+    }
+
+    #[test]
+    fn set_cookie_in_response_body_is_flagged() {
+        let entries = vec![entry(
+            &[],
+            Some(CapturedResponse {
+                status: 200,
+                mime_type: "text/plain".to_string(),
+                headers: std::collections::HashMap::new(),
+                body: Some("Set-Cookie: sid=xyz; HttpOnly".to_string()),
+            }),
+        )];
+        assert!(!audit_trace(&entries).is_empty());
+    }
+}
