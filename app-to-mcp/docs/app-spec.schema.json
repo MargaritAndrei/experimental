@@ -50,6 +50,17 @@
             "null"
           ]
         },
+        "refresh": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Refresh"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How a stale credential is renewed (#71). Absent when the recording saw\nno refresh. Optional and skipped when empty, so specs without it are\nunchanged. Added for M1 auth; keep in sync with the compiler's detector."
+        },
         "secret_ref": {
           "description": "Reference to the credential. Never the credential itself.",
           "type": [
@@ -235,6 +246,25 @@
       },
       "required": [
         "pick"
+      ],
+      "type": "object"
+    },
+    "Refresh": {
+      "additionalProperties": false,
+      "description": "The call that renews the credential when a request returns 401. The runtime\nreplays this before retrying the original call; if it also fails, the\ncockpit asks the user to sign in again. The spec stores the endpoint only,\nnever the token the endpoint returns.",
+      "properties": {
+        "method": {
+          "$ref": "#/$defs/HttpMethod",
+          "description": "HTTP method of the renewing call, e.g. `POST`."
+        },
+        "path": {
+          "description": "Path of the renewing call, e.g. `/auth/refresh`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "method",
+        "path"
       ],
       "type": "object"
     },

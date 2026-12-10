@@ -5,6 +5,7 @@ members = [
     "crates/record",
     "crates/compile",
     "crates/llm",
+    "crates/secrets",
     "crates/runtime",
     "crates/heal",
     "crates/cockpit",
@@ -24,6 +25,10 @@ clap = { version = "4", features = ["derive"] }
 # Same serde_yaml the recorder prototype already uses, so both halves of the
 # workspace parse YAML with one dependency.
 jsonschema = { version = "0.64", default-features = false }
+# Secret storage (#71): the spec holds only a secret_ref; the credential lives
+# in the OS keychain. `keyring` wraps macOS Keychain, Windows Credential Manager
+# and the Secret Service on Linux behind one API.
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

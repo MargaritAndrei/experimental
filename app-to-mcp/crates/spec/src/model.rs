@@ -59,6 +59,24 @@ pub struct Auth {
     /// Reference to the credential. Never the credential itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_ref: Option<String>,
+    /// How a stale credential is renewed (#71). Absent when the recording saw
+    /// no refresh. Optional and skipped when empty, so specs without it are
+    /// unchanged. Added for M1 auth; keep in sync with the compiler's detector.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh: Option<Refresh>,
+}
+
+/// The call that renews the credential when a request returns 401. The runtime
+/// replays this before retrying the original call; if it also fails, the
+/// cockpit asks the user to sign in again. The spec stores the endpoint only,
+/// never the token the endpoint returns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Refresh {
+    /// HTTP method of the renewing call, e.g. `POST`.
+    pub method: HttpMethod,
+    /// Path of the renewing call, e.g. `/auth/refresh`.
+    pub path: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
