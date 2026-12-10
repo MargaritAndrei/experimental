@@ -40,12 +40,35 @@ pub struct App {
     pub origin: String,
     /// Bumped on every patch a person approves in the cockpit.
     pub version: u64,
+    /// Lifecycle from architecture.md. Absent in older specs → [`SpecStatus::Active`].
+    #[serde(default, skip_serializing_if = "is_active_status")]
+    pub status: SpecStatus,
 }
 
 impl App {
     pub fn bump_version(&mut self) {
         self.version = self.version.saturating_add(1);
     }
+
+    pub fn mark_degraded(&mut self) {
+        self.status = SpecStatus::Degraded;
+    }
+}
+
+/// Spec lifecycle (draft → … → active; live test drift → degraded).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum SpecStatus {
+    Draft,
+    Reviewed,
+    #[default]
+    Active,
+    Degraded,
+    Published,
+}
+
+fn is_active_status(status: &SpecStatus) -> bool {
+    matches!(status, SpecStatus::Active)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -213,12 +236,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn missing_status_defaults_to_active() {
+        let yaml = r#"
+spec: app-to-mcp/v0
+app:
+  id: demo
+  name: Demo
+  origin: https://demo.example
+  version: 1
+auth:
+  kind: none
+tools: []
+"#;
+        let spec = AppSpec::from_yaml(yaml).unwrap();
+        assert_eq!(spec.app.status, SpecStatus::Active);
+        // Active is omitted on serialize so older readers stay happy.
+        let out = spec.to_yaml().unwrap();
+        assert!(!out.contains("status:"));
+    }
+
+    #[test]
     fn approved_patch_bumps_the_version() {
         let mut app = App {
             id: "acme-crm".to_string(),
             name: "Acme CRM".to_string(),
             origin: "https://crm.acme.internal".to_string(),
             version: 3,
+            status: SpecStatus::Active,
         };
         app.bump_version();
         assert_eq!(app.version, 4);

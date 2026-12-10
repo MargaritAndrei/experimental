@@ -394,6 +394,7 @@ mod tests {
                 name: "x".to_string(),
                 origin: "https://host".to_string(),
                 version: 1,
+                status: Default::default(),
             },
             auth: Some(Auth {
                 kind: AuthKind::None,

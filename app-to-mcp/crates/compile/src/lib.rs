@@ -7,10 +7,11 @@
 //! so the runtime (#73) serves exactly what this emits.
 
 use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
 
 use app_to_mcp_record::TraceEntry;
 use app_to_mcp_spec::{
-    App, AppSpec, Auth, AuthKind, Call, Csrf, HttpCall, HttpMethod, Output, Refresh, Risk,
+    App, AppSpec, Auth, AuthKind, Call, Csrf, HttpCall, HttpMethod, Output, Refresh, Replay, Risk,
     SpecVersion, TemplateValue, Tool,
 };
 use serde_json::{Value, json};
@@ -26,12 +27,27 @@ pub enum Error {
         #[source]
         source: std::io::Error,
     },
+    #[error("failed to write {path}: {source}")]
+    Write {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("invalid trace JSON: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("fixture count ({fixtures}) does not match tool count ({tools})")]
+    FixtureCountMismatch { fixtures: usize, tools: usize },
 }
 
-/// Compile a trace file on disk into an `AppSpec`.
-pub fn compile_path(trace_path: &str) -> Result<AppSpec, Error> {
+/// Spec plus one representative trace entry per tool (same order as `spec.tools`).
+#[derive(Debug)]
+pub struct CompileResult {
+    pub spec: AppSpec,
+    pub fixtures: Vec<TraceEntry>,
+}
+
+/// Compile a trace file on disk into an `AppSpec` and per-tool fixtures.
+pub fn compile_path(trace_path: &str) -> Result<CompileResult, Error> {
     let raw = std::fs::read_to_string(trace_path).map_err(|source| Error::Read {
         path: trace_path.to_string(),
         source,
@@ -40,8 +56,8 @@ pub fn compile_path(trace_path: &str) -> Result<AppSpec, Error> {
     compile(entries)
 }
 
-/// Compile recorded entries into an `AppSpec`.
-pub fn compile(entries: Vec<TraceEntry>) -> Result<AppSpec, Error> {
+/// Compile recorded entries into an `AppSpec` and per-tool fixtures.
+pub fn compile(entries: Vec<TraceEntry>) -> Result<CompileResult, Error> {
     if entries.is_empty() {
         return Err(Error::EmptyTrace);
     }
@@ -73,9 +89,11 @@ pub fn compile(entries: Vec<TraceEntry>) -> Result<AppSpec, Error> {
     }
 
     let mut tools = Vec::new();
+    let mut fixtures = Vec::new();
 
     for ((method, _origin, norm_path), group) in clusters {
         let total = group.len();
+        let sample = pick_sample(&group);
 
         // Observed values per query key and per JSON body field.
         let mut query_obs: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -128,8 +146,8 @@ pub fn compile(entries: Vec<TraceEntry>) -> Result<AppSpec, Error> {
                 if vals.len() == total {
                     required.push(k.clone());
                 }
-                let sample = vals.last().unwrap();
-                props.insert(k.clone(), json!({"type": infer_json_type(sample)}));
+                let sample_val = vals.last().unwrap();
+                props.insert(k.clone(), json!({"type": infer_json_type(sample_val)}));
                 json_tmpl.insert(k.clone(), TemplateValue::String(format!("{{{{{k}}}}}")));
             }
         }
@@ -151,29 +169,89 @@ pub fn compile(entries: Vec<TraceEntry>) -> Result<AppSpec, Error> {
             form: None,
         };
 
+        let name = build_tool_name(&method, &norm_path);
         tools.push(Tool {
-            name: build_tool_name(&method, &norm_path),
+            name: name.clone(),
             description: format!("{method} {norm_path} (inferred from {total} trace samples)"),
             risk: classify_risk(&method, &norm_path),
             input,
             call: Call::Http { http },
             output: infer_output(&group),
             fallback: None,
-            test: None,
+            // Final path is filled by [`attach_replay_fixtures`] after naming.
+            test: Some(Replay {
+                replay: format!("traces/{name}.0.json"),
+            }),
+        });
+        fixtures.push(sample);
+    }
+
+    Ok(CompileResult {
+        spec: AppSpec {
+            spec: SpecVersion::V0,
+            app: App {
+                id: app_id.to_string(),
+                name: app_id.to_string(),
+                origin,
+                version: 1,
+                status: Default::default(),
+            },
+            auth,
+            tools,
+        },
+        fixtures,
+    })
+}
+
+/// Prefer the last sample that captured a response body; otherwise the last sample.
+fn pick_sample(group: &[TraceEntry]) -> TraceEntry {
+    group
+        .iter()
+        .rev()
+        .find(|entry| {
+            entry
+                .response
+                .as_ref()
+                .and_then(|resp| resp.body.as_ref())
+                .is_some()
+        })
+        .or_else(|| group.last())
+        .cloned()
+        .expect("cluster group is non-empty")
+}
+
+/// Write `traces/<tool>.0.json` next to the spec and refresh each tool's `test.replay`.
+///
+/// Call this after LLM naming so fixture file names match the final tool names.
+pub fn attach_replay_fixtures(
+    spec: &mut AppSpec,
+    fixtures: &[TraceEntry],
+    out_dir: &Path,
+) -> Result<(), Error> {
+    if fixtures.len() != spec.tools.len() {
+        return Err(Error::FixtureCountMismatch {
+            fixtures: fixtures.len(),
+            tools: spec.tools.len(),
         });
     }
 
-    Ok(AppSpec {
-        spec: SpecVersion::V0,
-        app: App {
-            id: app_id.to_string(),
-            name: app_id.to_string(),
-            origin,
-            version: 1,
-        },
-        auth,
-        tools,
-    })
+    let traces_dir = out_dir.join("traces");
+    std::fs::create_dir_all(&traces_dir).map_err(|source| Error::Write {
+        path: traces_dir.display().to_string(),
+        source,
+    })?;
+
+    for (tool, fixture) in spec.tools.iter_mut().zip(fixtures.iter()) {
+        let relative = format!("traces/{}.0.json", tool.name);
+        let absolute = out_dir.join(&relative);
+        let json = serde_json::to_string_pretty(fixture)?;
+        std::fs::write(&absolute, json).map_err(|source| Error::Write {
+            path: absolute.display().to_string(),
+            source,
+        })?;
+        tool.test = Some(Replay { replay: relative });
+    }
+    Ok(())
 }
 
 fn build_input_schema(props: serde_json::Map<String, Value>, required: &[String]) -> Value {
@@ -506,5 +584,40 @@ mod tests {
             entry("GET", "https://api.example/token/info", Some(200)),
         ];
         assert!(detect_refresh(&entries).is_none());
+    }
+
+    #[test]
+    fn compile_sets_provisional_replay_and_writes_fixtures() {
+        let mut with_body = entry("GET", "https://api.example/api/users?q=a", Some(200));
+        with_body.response.as_mut().unwrap().body = Some(r#"{"items":[{"id":"1"}]}"#.to_string());
+        let result = compile(vec![with_body]).unwrap();
+        assert_eq!(result.spec.tools.len(), 1);
+        assert_eq!(result.fixtures.len(), 1);
+        let tool = &result.spec.tools[0];
+        assert!(
+            tool.test.as_ref().unwrap().replay.starts_with("traces/")
+                && tool.test.as_ref().unwrap().replay.ends_with(".0.json")
+        );
+
+        let dir = tempfile_dir();
+        let mut spec = result.spec;
+        attach_replay_fixtures(&mut spec, &result.fixtures, &dir).unwrap();
+        let replay = spec.tools[0].test.as_ref().unwrap().replay.clone();
+        assert!(dir.join(&replay).is_file());
+        let loaded: TraceEntry =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(&replay)).unwrap()).unwrap();
+        assert!(loaded.response.unwrap().body.unwrap().contains("items"));
+    }
+
+    fn tempfile_dir() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "app-to-mcp-compile-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
     }
 }

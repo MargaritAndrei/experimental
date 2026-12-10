@@ -41,6 +41,9 @@ enum Command {
     Test {
         /// Path to the YAML spec file.
         spec: PathBuf,
+        /// Hit the real origin (read-only tools only). Marks the spec degraded on drift.
+        #[arg(long)]
+        live: bool,
     },
 }
 
@@ -56,9 +59,9 @@ fn main() -> Result<()> {
     match cli.command {
         Command::Record { target } => record_trace(&target)?,
         Command::Compile { trace } => compile_trace(&trace)?,
-        Command::Serve { spec } => info!(?spec, "serve: not yet implemented"),
+        Command::Serve { spec } => serve_spec(&spec)?,
         Command::Lint { spec } => lint_spec(&spec)?,
-        Command::Test { spec } => info!(?spec, "test: not yet implemented"),
+        Command::Test { spec, live } => test_spec(&spec, live)?,
     }
 
     Ok(())
@@ -77,10 +80,11 @@ fn record_trace(target: &str) -> Result<()> {
     Ok(())
 }
 
-/// Compile a trace into an app spec, write `app-spec.yaml`, and lint it (#70-72).
+/// Compile a trace into an app spec, write `app-spec.yaml` + `traces/`, and lint it (#70-72, #74).
 fn compile_trace(trace: &Path) -> Result<()> {
-    let mut spec = app_to_mcp_compile::compile_path(&trace.display().to_string())
+    let compiled = app_to_mcp_compile::compile_path(&trace.display().to_string())
         .map_err(|e| anyhow::anyhow!("compile failed: {e}"))?;
+    let mut spec = compiled.spec;
 
     // LLM pass (#72): better names, descriptions and risk tiers. The heuristic
     // namer runs offline so compile never needs a key; a real provider plugs in
@@ -95,12 +99,29 @@ fn compile_trace(trace: &Path) -> Result<()> {
     )
     .map_err(|e| anyhow::anyhow!("naming failed: {e}"))?;
 
+    // Replay fixtures use the final tool names (#74).
+    let out_dir = Path::new(".");
+    app_to_mcp_compile::attach_replay_fixtures(&mut spec, &compiled.fixtures, out_dir)
+        .map_err(|e| anyhow::anyhow!("replay fixtures failed: {e}"))?;
+
     let yaml = spec
         .to_yaml()
         .map_err(|e| anyhow::anyhow!("serialize failed: {e}"))?;
     std::fs::write("app-spec.yaml", &yaml)?;
-    println!("Compilat {} tool-uri in app-spec.yaml", spec.tools.len());
+    println!(
+        "Compilat {} tool-uri in app-spec.yaml (+ {} replay fixtures)",
+        spec.tools.len(),
+        compiled.fixtures.len()
+    );
     Ok(())
+}
+
+/// Serve the spec as an MCP server on stdio (#73). Blocks until the host hangs up.
+fn serve_spec(path: &Path) -> Result<()> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    runtime
+        .block_on(app_to_mcp_runtime::serve_stdio(path))
+        .map_err(|e| anyhow::anyhow!("serve failed: {e}"))
 }
 
 /// Print one line per problem and exit 1. An empty report is a clean spec:
@@ -115,6 +136,35 @@ fn lint_spec(path: &Path) -> Result<()> {
         eprintln!("error: {finding}");
     }
     bail!("{} problem(s) in {}", findings.len(), path.display());
+}
+
+/// Offline (default) or live replay tests (#74). Writes `test-results.json` next to the spec.
+fn test_spec(path: &Path, live: bool) -> Result<()> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let report = runtime
+        .block_on(app_to_mcp_verify::run_path(path, live))
+        .map_err(|e| anyhow::anyhow!("test failed: {e}"))?;
+
+    println!("{}", report.summary_line());
+    for tool in &report.tools {
+        let mark = match tool.passed {
+            Some(true) => "ok",
+            Some(false) => "FAIL",
+            None => "skip",
+        };
+        println!("  [{mark}] {}: {}", tool.name, tool.detail);
+    }
+    let results = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .join("test-results.json");
+    info!(?results, "wrote test-results.json");
+
+    if !report.all_passed() || report.degraded {
+        bail!("{}", report.summary_line());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

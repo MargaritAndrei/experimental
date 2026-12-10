@@ -13,6 +13,10 @@
           "description": "Site origin (`https://crm.acme.internal`) or the desktop app's identity.",
           "type": "string"
         },
+        "status": {
+          "$ref": "#/$defs/SpecStatus",
+          "description": "Lifecycle from architecture.md. Absent in older specs → [`SpecStatus::Active`]."
+        },
         "version": {
           "description": "Bumped on every patch a person approves in the cockpit.",
           "format": "uint64",
@@ -287,6 +291,17 @@
         "read",
         "write",
         "destructive"
+      ],
+      "type": "string"
+    },
+    "SpecStatus": {
+      "description": "Spec lifecycle (draft → … → active; live test drift → degraded).",
+      "enum": [
+        "draft",
+        "reviewed",
+        "active",
+        "degraded",
+        "published"
       ],
       "type": "string"
     },

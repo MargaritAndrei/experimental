@@ -13,8 +13,8 @@ anyhow.workspace = true
 clap.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-tokio = { version = "1", features = ["rt-multi-thread"] }
-serde_json = "1"
+tokio.workspace = true
+serde_json.workspace = true
 
 # TODO(radu): decomenteaza fiecare crate cand il apelezi din main.rs
 # Issue 67: `app-to-mcp lint` valideaza spec-ul prin acest crate.
@@ -22,6 +22,9 @@ app-to-mcp-spec = { path = "../crates/spec" }
 app-to-mcp-record = { path = "../crates/record" }
 app-to-mcp-compile = { path = "../crates/compile" }
 app-to-mcp-llm = { path = "../crates/llm" }
-# app-to-mcp-runtime = { path = "../crates/runtime" }
+# Issue 73: `app-to-mcp serve` pe stdio via rmcp.
+app-to-mcp-runtime = { path = "../crates/runtime" }
+# Issue 74: `app-to-mcp test` / `test --live`.
+app-to-mcp-verify = { path = "../crates/verify" }
 # app-to-mcp-heal = { path = "../crates/heal" }
 # app-to-mcp-cockpit = { path = "../crates/cockpit" }
