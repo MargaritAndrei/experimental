@@ -21,6 +21,7 @@ serde_json = "1"
 app-to-mcp-spec = { path = "../crates/spec" }
 app-to-mcp-record = { path = "../crates/record" }
 app-to-mcp-compile = { path = "../crates/compile" }
+app-to-mcp-llm = { path = "../crates/llm" }
 # app-to-mcp-runtime = { path = "../crates/runtime" }
 # app-to-mcp-heal = { path = "../crates/heal" }
 # app-to-mcp-cockpit = { path = "../crates/cockpit" }

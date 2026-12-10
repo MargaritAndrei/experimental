@@ -79,8 +79,22 @@ fn record_trace(target: &str) -> Result<()> {
 
 /// Compile a trace into an app spec, write `app-spec.yaml`, and lint it (#70-72).
 fn compile_trace(trace: &Path) -> Result<()> {
-    let spec = app_to_mcp_compile::compile_path(&trace.display().to_string())
+    let mut spec = app_to_mcp_compile::compile_path(&trace.display().to_string())
         .map_err(|e| anyhow::anyhow!("compile failed: {e}"))?;
+
+    // LLM pass (#72): better names, descriptions and risk tiers. The heuristic
+    // namer runs offline so compile never needs a key; a real provider plugs in
+    // here behind the same `Namer` trait. Keyed by the trace path for the cache.
+    let trace_hash = trace.display().to_string();
+    let mut cache = app_to_mcp_llm::NamingCache::new();
+    app_to_mcp_llm::name_spec(
+        &mut spec,
+        &app_to_mcp_llm::HeuristicNamer,
+        &mut cache,
+        &trace_hash,
+    )
+    .map_err(|e| anyhow::anyhow!("naming failed: {e}"))?;
+
     let yaml = spec
         .to_yaml()
         .map_err(|e| anyhow::anyhow!("serialize failed: {e}"))?;
